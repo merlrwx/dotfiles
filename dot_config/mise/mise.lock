@@ -733,3 +733,29 @@ checksum = "sha256:8e34fc298390875de416e6a4afcb8cabeceb25d9aa8506c1a2f9353cf702e
 url = "https://github.com/mikefarah/yq/releases/download/v4.54.1/yq_linux_amd64"
 url_api = "https://api.github.com/repos/mikefarah/yq/releases/assets/597222595"
 provenance = "cosign"
+
+[[tools.aws]]
+version = "2.37.8"
+backend = "aqua:aws/aws-cli"
+specifiers = ["2.37.8"]
+
+[tools.aws."platforms.linux-arm64"]
+checksum = "sha256:00c4bac1cac8624b728d991f821428d5de1e0cb56e3803045b85bff63bedee8b"
+url = "https://awscli.amazonaws.com/awscli-exe-linux-aarch64-2.37.8.zip"
+
+[tools.aws."platforms.linux-x64"]
+checksum = "sha256:6a2f98fee0901ff623ff9abb5c80f4d67c40e5c0ac5e2ad7afa2ba756a7d5088"
+url = "https://awscli.amazonaws.com/awscli-exe-linux-x86_64-2.37.8.zip"
+
+[[tools.gcloud]]
+version = "594.0.1"
+backend = "vfox:jdx/vfox-gcloud"
+specifiers = ["594.0.1"]
+
+[tools.gcloud."platforms.linux-arm64"]
+checksum = "sha256:5431df9d2ba9be5917ee7a1ff6d7c7d2720dfc82690b3f8de4bfacdad093d792"
+url = "https://storage.googleapis.com/cloud-sdk-release/google-cloud-sdk-594.0.1-linux-arm.tar.gz"
+
+[tools.gcloud."platforms.linux-x64"]
+checksum = "sha256:5f8cd9fade09784bde9e15dcfac29736e1a8041e43e5e6a2d8e5f12fd28a828b"
+url = "https://storage.googleapis.com/cloud-sdk-release/google-cloud-sdk-594.0.1-linux-x86_64.tar.gz"

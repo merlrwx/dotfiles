@@ -28,6 +28,8 @@ usage = "3.5.5"
 python = "3.14.8"
 uv = "0.12.22"
 "pipx:copier" = "9.18.2"
+aws = "2.37.8"
+gcloud = "594.0.1"
 
 [settings]
 pin = true
