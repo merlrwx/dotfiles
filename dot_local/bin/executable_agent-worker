@@ -426,6 +426,48 @@ def workspace_identity(task: dict[str, Any], *, exclusive: bool = False) -> None
             raise WorkerError("Refusing cleanup of a workspace with additional panes or tabs.")
 
 
+def workspace_gone(task: dict[str, Any]) -> bool:
+    result = run(["herdr", "workspace", "get", task["workspace_id"]], check=False)
+    if not result.returncode:
+        return False
+    for stream in (result.stderr, result.stdout):
+        try:
+            if json.loads(stream)["error"]["code"] == "workspace_not_found":
+                return True
+        except (ValueError, KeyError, TypeError):
+            continue
+    return False  # Any other failure is reported by workspace_identity.
+
+
+def require_no_session(task: dict[str, Any]) -> None:
+    """Prove no Herdr workspace or agent still uses a worker without a recorded workspace."""
+    worktree = Path(task["worktree"]).resolve()
+    workspaces = result_payload(herdr_json("workspace", "list")).get("workspaces")
+    agents = result_payload(herdr_json("agent", "list")).get("agents")
+    if not isinstance(workspaces, list) or not isinstance(agents, list):
+        raise WorkerError("Invalid Herdr workspace or agent list.")
+    if any(item.get("label") == task["herdr_name"]
+           or (workspace_path(item) and Path(workspace_path(item)).resolve() == worktree)
+           for item in workspaces):
+        raise WorkerError("Another Herdr workspace holds this worker; manual reconciliation required.")
+    for agent in agents:
+        directories = [agent.get("cwd"), agent.get("foreground_cwd")]
+        if agent.get("name") == task["herdr_name"] or any(
+                item and Path(item).resolve().is_relative_to(worktree) for item in directories):
+            raise WorkerError("A Herdr agent still uses this worker; refusing cleanup.")
+
+
+def require_never_created(task: dict[str, Any]) -> None:
+    """A failed launch may be retired only if it left no worktree, branch or session."""
+    if task.get("status") != "launch_failed" or task.get("goal_activated_at") or Path(task["worktree"]).exists():
+        raise WorkerError("Task without a Herdr workspace is not a failed, uncreated launch; refusing cleanup.")
+    branch = run(["git", f"--git-dir={task['repository_id']}", "show-ref", "--verify", "--quiet",
+                  f"refs/heads/{task['branch']}"], check=False)
+    if branch.returncode != 1:
+        raise WorkerError("Cannot prove the failed launch created no branch; manual recovery required.")
+    require_no_session(task)
+
+
 def live_agent(task: dict[str, Any]) -> dict[str, Any] | None:
     data = result_payload(herdr_json("agent", "list"))
     agents = data.get("agents")
@@ -902,7 +944,19 @@ def integrate_locked(args: argparse.Namespace, path: Path) -> int:
     if hashlib.sha256(patch_bytes).hexdigest() != task.get("patch_sha256"):
         raise WorkerError("Collected patch digest mismatch; integration refused.")
     patch = patch_bytes.decode("utf-8")
-    if patch:
+    superseded_by = None
+    if args.superseded_by:
+        # The coordinator attests that an amended form of the patch landed. Bound the
+        # claim: that history must lead to --at and touch every collected path.
+        superseded_by = git(root, "rev-parse", "--verify", f"{args.superseded_by}^{{commit}}")
+        for older, newer in ((task["base_commit"], superseded_by), (superseded_by, integration_commit)):
+            if run(["git", "-C", str(root), "merge-base", "--is-ancestor", older, newer], check=False).returncode:
+                raise WorkerError("--superseded-by must descend from the worker base and be contained in --at.")
+        touched = set(git(root, "diff", "--name-only", "--no-renames", task["base_commit"], superseded_by).splitlines())
+        missing = sorted({name for line in task["changed_paths"] for name in line.split("\t")[1:]} - touched)
+        if missing:
+            raise WorkerError(f"--superseded-by does not change these collected paths: {', '.join(missing)}")
+    elif patch:
         with tempfile.TemporaryDirectory(prefix="agent-worker-integrated-") as temporary_dir:
             snapshot = Path(temporary_dir) / "patch"
             snapshot.write_bytes(patch_bytes)
@@ -916,7 +970,10 @@ def integrate_locked(args: argparse.Namespace, path: Path) -> int:
                 check=False,
             )
             if checked.returncode:
-                raise WorkerError("The collected task patch is not present in the integration commit.")
+                raise WorkerError(
+                    "The collected task patch is not present in the integration commit. If it was amended "
+                    "before committing, review the difference and pass --superseded-by COMMIT."
+                )
     verify_path = Path(args.verify)
     verify_path = verify_path.resolve() if verify_path.is_absolute() else (root / verify_path).resolve()
     try:
@@ -939,11 +996,13 @@ def integrate_locked(args: argparse.Namespace, path: Path) -> int:
     task["integration_verifier"] = str(verify_relative)
     task["integration_verifier_sha256"] = verify_digest
     task["integrated_at"] = now()
+    task["superseded_by"] = superseded_by
     write_manifest(path, manifest)
     print(json.dumps({
         "name": args.name,
         "status": "integrated",
         "integration_commit": integration_commit,
+        "superseded_by": superseded_by,
         "integration_verifier": str(verify_relative),
         "integration_verifier_sha256": verify_digest,
     }, indent=2))
@@ -979,7 +1038,9 @@ def command_cleanup(args: argparse.Namespace) -> int:
             return 0
         worktree = Path(task["worktree"])
         proof = task.get("cleanup_proof")
-        if not worktree.exists():
+        if not task.get("workspace_id") and args.abandon:
+            require_never_created(task)
+        elif not worktree.exists():
             if not proof or hashlib.sha256(Path(proof["archive"]).read_bytes()).hexdigest() != proof["archive_sha256"]:
                 raise WorkerError("Missing worktree without durable pre-removal proof; refusing cleanup recovery.")
             # A prior removal may have succeeded before its response was recorded.
@@ -989,10 +1050,16 @@ def command_cleanup(args: argparse.Namespace) -> int:
                 raise WorkerError("Worktree missing but workspace still present; manual reconciliation required.")
         else:
             validate_worktree(task)
-            workspace_identity(task, exclusive=True)
-            agent = live_agent(task)
-            if agent and agent.get("agent_status") not in {"idle", "done"}:
-                raise WorkerError("Refusing cleanup of a live working or uncertain session.")
+            # A closed workspace has no panes left to protect; every Git, goal and
+            # archive check below still applies.
+            gone = workspace_gone(task)
+            if gone:
+                require_no_session(task)
+            else:
+                workspace_identity(task, exclusive=True)
+                agent = live_agent(task)
+                if agent and agent.get("agent_status") not in {"idle", "done"}:
+                    raise WorkerError("Refusing cleanup of a live working or uncertain session.")
             state = task_state(task)
             if state in {"active", "paused", "blocked", "invalid"}:
                 raise WorkerError("Refusing cleanup while the goal is active or unverified.")
@@ -1034,17 +1101,25 @@ def command_cleanup(args: argparse.Namespace) -> int:
             write_manifest(path, manifest)
             if tree_fingerprint(worktree) != before:
                 raise WorkerError("Worker files changed before removal; refusing cleanup.")
-            run(["herdr", "worktree", "remove", "--workspace", task["workspace_id"], "--force"])
+            if gone:
+                require_no_session(task)
+                # Force only discards the exact integrated patch proven above; an
+                # abandoned worktree must still be clean when Git removes it.
+                force = ["--force"] if task.get("status") == "integrated" else []
+                run(["git", f"--git-dir={task['repository_id']}", "worktree", "remove", *force, str(worktree)])
+            else:
+                run(["herdr", "worktree", "remove", "--workspace", task["workspace_id"], "--force"])
             if worktree.exists():
-                raise WorkerError("Herdr returned success but worktree still exists.")
+                raise WorkerError("Removal reported success but worktree still exists.")
         task["cleaned_at"] = now()
         write_manifest(path, manifest)
         # Remove only empty generated containers, never the configured root.
         for directory in (worktree.parent, worktree.parent.parent):
             with contextlib.suppress(OSError):
                 directory.rmdir()
-    print(json.dumps({"name": args.name, "cleaned": True, "branch_retained": task["branch"],
-                      "archive": proof["archive"]}, indent=2))
+    print(json.dumps({"name": args.name, "cleaned": True,
+                      "branch_retained": task["branch"] if proof else None,
+                      "archive": proof["archive"] if proof else None}, indent=2))
     return 0
 
 
@@ -1104,12 +1179,14 @@ def parser() -> argparse.ArgumentParser:
     integrated.add_argument("--at", required=True, help="integration commit containing this task patch")
     integrated.add_argument("--checkout", default=".", help="clean integration worktree at --at")
     integrated.add_argument("--verify", default="scripts/verify", help="combined integration verifier")
+    integrated.add_argument("--superseded-by", metavar="COMMIT",
+                            help="record that an amended form of the patch landed in COMMIT")
     integrated.set_defaults(handler=command_integrated)
 
     cleanup = sub.add_parser("cleanup", help="remove an integrated clean Herdr worktree")
     cleanup.add_argument("name")
     cleanup.add_argument("--run-id")
-    cleanup.add_argument("--abandon", action="store_true", help="allow cleanup of a pristine abandoned worker")
+    cleanup.add_argument("--abandon", action="store_true", help="allow cleanup of a pristine abandoned worker or a failed launch that created nothing")
     cleanup.set_defaults(handler=command_cleanup)
     return command
 

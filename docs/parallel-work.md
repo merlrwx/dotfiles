@@ -160,6 +160,22 @@ Integration validates the saved patch digest, checks containment at the specifie
 commit, requires the recorded base ancestry and a clean checkout, and runs the
 combined verifier. Changing or truncating a collected patch invalidates it.
 
+If the patch was amended before committing, containment fails. Compare the worker
+worktree with the commit first, then record the difference explicitly:
+
+```bash
+agent-worker integrated api --run-id org-upgrade --at HEAD \
+  --checkout /path/to/api-integration --verify scripts/verify \
+  --superseded-by <commit>
+```
+
+The named commit must descend from the worker base, be contained in `--at`, and
+change every collected path. These checks do not compare content; the option is
+the coordinator's attestation, kept in the run manifest as `superseded_by`.
+
+Verifiers run in the worker worktree. Tools they call must resolve there, from
+the repository's `mise.toml` or the global mise config.
+
 Serialize overlapping scopes. The coordinator resolves design conflicts rather
 than allowing workers to take over sibling tasks. Inspect Git status before
 staging, and stage only task-owned files.
@@ -186,6 +202,11 @@ a refusal. Archives, branches and run manifests remain available; the helper
 reports the archive path. This trades recoverability for retained central storage;
 review archives before deleting them separately. No automatic deletion of old
 user worktrees or branches is performed.
+
+If Herdr reports `workspace_not_found`, the panes are already closed. Cleanup
+confirms that no other workspace or agent uses the worktree, applies the same
+checks and archive, and removes the worktree with Git. A failed launch that left
+no worktree, branch or session can be retired with `--abandon`.
 
 Partial cleanup recovery requires durable pre-removal proof. A missing worktree
 without that proof is not assumed safe, and saved server-local workspace IDs

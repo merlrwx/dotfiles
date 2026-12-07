@@ -129,6 +129,9 @@ def option(name):
 if args[:2] == ['agent', 'list']:
     print(json.dumps({'result': {'agents': [dict(item, name=name) for name, item in state['agents'].items()]}}))
 elif args[:2] == ['workspace', 'get']:
+    if args[2] not in state['workspaces']:
+        print(json.dumps({'error': {'code': 'workspace_not_found', 'message': f'workspace {args[2]} not found'}}), file=sys.stderr)
+        raise SystemExit(1)
     item = state['workspaces'][args[2]]
     print(json.dumps({'result': {'workspace': dict(item, workspace_id=args[2], worktree={'checkout_path': item['path']})}}))
 elif args[:2] == ['workspace', 'list']:
@@ -705,5 +708,84 @@ else:
     assert call_worker("resume", "inputs", "--run-id", "inputs", check=False).returncode != 0
     run([str(goal_cli), "complete"], cwd=pinned_root)
     assert call_worker("collect", "inputs", "--run-id", "inputs", check=False).returncode != 0
+
+    # A closed Herdr workspace means closed panes, not permission to skip checks.
+    def close_workspace(task: dict) -> None:
+        state = json.loads(fake_state.read_text())
+        del state["workspaces"][task["workspace_id"]]
+        state["agents"].pop(task["herdr_name"], None)
+        fake_state.write_text(json.dumps(state))
+
+    def gone_worker(name: str) -> tuple[dict, Path]:
+        task = json.loads(call_worker("spawn", "--run-id", "gone", "--repo", str(repo), "--name", name,
+            "--goal", str(goals / "phase-01.md"), "--verify", str(verify_ok)).stdout)
+        return task, Path(task["worktree"])
+
+    amended, amended_root = gone_worker("amended")
+    (amended_root / "component-a.txt").write_text("amended\n")
+    run([str(goal_cli), "complete"], cwd=amended_root)
+    call_worker("collect", "amended", "--run-id", "gone")
+    before_amend = git(repo, "rev-parse", "HEAD")
+    (repo / "component-a.txt").write_text("amended before commit\n")
+    git(repo, "commit", "-qm", "test: amended integration", "component-a.txt")
+    landed = git(repo, "rev-parse", "HEAD")
+    integrate = ("integrated", "amended", "--run-id", "gone", "--at", "HEAD",
+                 "--checkout", str(repo), "--verify", "scripts/verify-a")
+    (repo / "scripts/verify-a").write_text("#!/bin/sh\nexit 0\n")
+    git(repo, "commit", "-qm", "test: passing integration verifier", "scripts/verify-a")
+    refused = call_worker(*integrate, check=False)
+    assert refused.returncode != 0 and "--superseded-by" in refused.stderr
+    for wrong, message in ((before_amend, "does not change these collected paths"), (base, "must descend")):
+        refused = call_worker(*integrate, "--superseded-by", wrong, check=False)
+        assert refused.returncode != 0 and message in refused.stderr, refused.stderr
+    recorded = json.loads(call_worker(*integrate, "--superseded-by", landed).stdout)
+    assert recorded["superseded_by"] == landed
+
+    close_workspace(amended)
+    # An agent that still sits in the worktree blocks removal.
+    state = json.loads(fake_state.read_text())
+    state["agents"]["stray"] = {"agent_status": "idle", "cwd": str(amended_root), "workspace_id": "elsewhere"}
+    fake_state.write_text(json.dumps(state))
+    refused = call_worker("cleanup", "amended", "--run-id", "gone", check=False)
+    assert refused.returncode != 0 and "still uses" in refused.stderr and amended_root.exists()
+    del state["agents"]["stray"]
+    fake_state.write_text(json.dumps(state))
+    (amended_root / "late.txt").write_text("uncollected\n")
+    refused = call_worker("cleanup", "amended", "--run-id", "gone", check=False)
+    assert refused.returncode != 0 and "differs" in refused.stderr and amended_root.exists()
+    (amended_root / "late.txt").unlink()
+    cleaned = json.loads(call_worker("cleanup", "amended", "--run-id", "gone").stdout)
+    assert not amended_root.exists() and Path(cleaned["archive"]).is_file()
+
+    abandoned, abandoned_root = gone_worker("abandoned")
+    run([str(goal_cli), "complete"], cwd=abandoned_root)
+    close_workspace(abandoned)
+    assert call_worker("cleanup", "abandoned", "--run-id", "gone", check=False).returncode != 0
+    (abandoned_root / "dirty.txt").write_text("uncollected\n")
+    assert call_worker("cleanup", "abandoned", "--run-id", "gone", "--abandon", check=False).returncode != 0
+    assert abandoned_root.exists()
+    (abandoned_root / "dirty.txt").unlink()
+    call_worker("cleanup", "abandoned", "--run-id", "gone", "--abandon")
+    assert not abandoned_root.exists()
+
+    # A launch that created nothing can be retired, but only explicitly.
+    environment["FAKE_HERDR_LOSE_CREATE"] = "1"
+    assert call_worker("spawn", "--run-id", "gone", "--repo", str(repo), "--name", "uncreated",
+        "--goal", str(goals / "phase-01.md"), "--verify", str(verify_ok), check=False).returncode != 0
+    environment.pop("FAKE_HERDR_LOSE_CREATE")
+    gone_manifest = temp / "state/agent-runs/gone.json"
+    uncreated = json.loads(gone_manifest.read_text())["tasks"]["uncreated"]
+    refused = call_worker("cleanup", "uncreated", "--run-id", "gone", "--abandon", check=False)
+    assert refused.returncode != 0 and Path(uncreated["worktree"]).exists()
+    close_workspace(dict(uncreated, workspace_id=next(
+        key for key, item in json.loads(fake_state.read_text())["workspaces"].items()
+        if item["path"] == uncreated["worktree"])))
+    git(repo, "worktree", "remove", "--force", uncreated["worktree"])
+    refused = call_worker("cleanup", "uncreated", "--run-id", "gone", "--abandon", check=False)
+    assert refused.returncode != 0 and "created no branch" in refused.stderr
+    git(repo, "branch", "-D", uncreated["branch"])
+    assert call_worker("cleanup", "uncreated", "--run-id", "gone", check=False).returncode != 0
+    call_worker("cleanup", "uncreated", "--run-id", "gone", "--abandon")
+    assert json.loads(gone_manifest.read_text())["tasks"]["uncreated"]["cleaned_at"]
 
 print("agent-worker checks passed.")
