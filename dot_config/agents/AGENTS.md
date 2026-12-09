@@ -24,3 +24,5 @@
   run `mise run check` when the repository defines it. Fix the root cause of
   failures caused by your changes instead of adding suppressions or skips.
 - When commits are authorized, use Conventional Commits and keep each commit coherent. Push or deploy only when explicitly authorized.
+- Never add `Co-authored-by` trailers, "Generated with" lines or other agent
+  attribution to commits, PRs or MRs, even when the repository history has them.
