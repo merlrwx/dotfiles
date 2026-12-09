@@ -5,6 +5,24 @@
 # If not running interactively, don't do anything
 [[ $- != *i* ]] && return
 
+# WSL appends every Windows folder to PATH, and searching them makes each
+# command lookup slow, so drop them before anything looks a command up. pbcopy,
+# pbpaste and open reach Windows by full path; run any other Windows program by
+# its /mnt/c/... path.
+__dotfiles_wsl=0
+__dotfiles_osrelease="${DOTFILES_OSRELEASE:-/proc/sys/kernel/osrelease}"
+if [[ -r $__dotfiles_osrelease && $(<"$__dotfiles_osrelease") == *[Mm]icrosoft* ]]; then
+    __dotfiles_wsl=1
+    __dotfiles_keep=""
+    IFS=: read -ra __dotfiles_dirs <<<"$PATH"
+    for __dotfiles_dir in "${__dotfiles_dirs[@]}"; do
+        [[ $__dotfiles_dir == /mnt/[a-z]/* ]] || __dotfiles_keep+=":$__dotfiles_dir"
+    done
+    PATH="${__dotfiles_keep#:}"
+    unset __dotfiles_keep __dotfiles_dirs __dotfiles_dir
+fi
+unset __dotfiles_osrelease
+
 # Load ble.sh early so it can integrate with the rest of this interactive shell.
 if [[ -r "$HOME/.local/share/blesh/ble.sh" ]]; then
     source -- "$HOME/.local/share/blesh/ble.sh" --attach=prompt
@@ -23,6 +41,13 @@ export VISUAL=nvim
 export NODE_USE_SYSTEM_CA="${NODE_USE_SYSTEM_CA:-1}"
 # Preserve a host-provided opener in remote environments (for example, VS Code
 # Dev Containers); a container-local browser usually cannot open the host UI.
+
+# Under WSL, links and logins open in the Windows browser. A host-provided
+# opener still wins.
+if ((__dotfiles_wsl)) && [[ -z ${BROWSER-} ]]; then
+    export BROWSER="$HOME/.local/bin/open"
+fi
+unset __dotfiles_wsl
 
 # Useful folders
 export REPOS="$HOME/jd/20-29-code/repos"

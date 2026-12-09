@@ -16,10 +16,7 @@ tests/**
 # Host-specific output layouts stay local to each machine.
 .config/sway/config.d/10-desktop-outputs.conf
 
-{{- $detectedProfile := "cli" -}}
-{{- if and (eq .chezmoi.os "linux") (eq .chezmoi.osRelease.id "fedora") -}}
-{{- $detectedProfile = "fedora-sway" -}}
-{{- end -}}
+{{- $detectedProfile := includeTemplate "default-profile" . -}}
 {{- $profile := get . "profile" | default $detectedProfile -}}
 {{- if ne $profile "fedora-sway" }}
 # Desktop configuration is only managed by the Fedora Sway profile.

@@ -22,19 +22,16 @@ local function has_native_clipboard()
         and (executable("xclip") or executable("xsel"))
 end
 
-if is_wsl() and executable("clip.exe") and executable("powershell.exe") then
-    local paste = {
-        "powershell.exe",
-        "-NoLogo",
-        "-NoProfile",
-        "-Command",
-        [[[Console]::Out.Write($(Get-Clipboard -Raw).ToString().Replace("`r", ""))]],
-    }
-
+-- pbcopy and pbpaste reach the Windows clipboard by full path, so this works
+-- with the Windows folders left out of PATH, and they convert to UTF-16 so
+-- text beyond ASCII survives the copy.
+local pbcopy = vim.fn.expand("~/.local/bin/pbcopy")
+local pbpaste = vim.fn.expand("~/.local/bin/pbpaste")
+if is_wsl() and executable(pbcopy) and executable(pbpaste) then
     vim.g.clipboard = {
         name = "WslClipboard",
-        copy = { ["+"] = "clip.exe", ["*"] = "clip.exe" },
-        paste = { ["+"] = paste, ["*"] = paste },
+        copy = { ["+"] = pbcopy, ["*"] = pbcopy },
+        paste = { ["+"] = pbpaste, ["*"] = pbpaste },
         cache_enabled = 0,
     }
 elseif (

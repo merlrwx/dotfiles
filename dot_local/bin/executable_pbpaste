@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# pbpaste: prints the clipboard, as on macOS. Under WSL it is the Windows
+# clipboard, with Windows line ends made Unix ones; on desktop Linux, Wayland's
+# or X11's.
+
+if grep -qsi microsoft "${DOTFILES_OSRELEASE:-/proc/sys/kernel/osrelease}"; then
+    powershell="$(wslpath -u 'C:\Windows')/System32/WindowsPowerShell/v1.0/powershell.exe" || exit
+    set -o pipefail
+    # Run from a Windows folder so Windows never sees a WSL path as its
+    # current directory; print UTF-8 with no added newline.
+    (cd "${powershell%/*}" && "$powershell" -NoLogo -NoProfile -NonInteractive -Command \
+        '[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); [Console]::Out.Write((Get-Clipboard -Raw))' \
+        </dev/null) | tr -d '\r'
+    exit
+fi
+
+if [[ -n ${WAYLAND_DISPLAY-} ]] && command -v wl-paste >/dev/null; then
+    exec wl-paste --no-newline
+fi
+if [[ -n ${DISPLAY-} ]] && command -v xclip >/dev/null; then
+    exec xclip -selection clipboard -o
+fi
+
+echo "pbpaste: needs WSL, wl-clipboard (Wayland) or xclip (X11)" >&2
+exit 1

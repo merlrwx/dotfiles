@@ -1,7 +1,4 @@
-{{- $detectedProfile := "cli" -}}
-{{- if and (eq .chezmoi.os "linux") (eq .chezmoi.osRelease.id "fedora") -}}
-{{- $detectedProfile = "fedora-sway" -}}
-{{- end -}}
+{{- $detectedProfile := includeTemplate "default-profile" . -}}
 {{- $profile := get . "profile" | default $detectedProfile -}}
 #!/usr/bin/env bash
 

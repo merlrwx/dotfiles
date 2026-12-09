@@ -1,0 +1,147 @@
+{{- $wsl := includeTemplate "wsl" . -}}
+#!/usr/bin/env bash
+# Sets up the Windows side of a WSL host: WezTerm's config and font, the WSL2
+# network setting and ~/Downloads. Reruns when these change:
+# wezterm.lua {{ include "assets/wsl/wezterm.lua" | sha256sum }}
+# wslconfig {{ include "assets/wsl/wslconfig" | sha256sum }}
+
+set -euo pipefail
+
+if [[ {{ $wsl | quote }} != "true" ]]; then
+    exit 0
+fi
+
+wezterm_config={{ joinPath .chezmoi.sourceDir "assets/wsl/wezterm.lua" | quote }}
+wslconfig_settings={{ joinPath .chezmoi.sourceDir "assets/wsl/wslconfig" | quote }}
+
+windows="$(wslpath -u 'C:\Windows')"
+powershell="$windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+tmp="$(mktemp -d)"
+trap 'rm -rf -- "$tmp"' EXIT
+
+# Runs PowerShell on Windows from a Windows folder, so Windows never sees a WSL
+# path as its current directory, and prints its UTF-8 output.
+winps() (
+    cd "${powershell%/*}"
+    "$powershell" -NoLogo -NoProfile -NonInteractive -Command \
+        "\$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.Encoding]::UTF8; $1" \
+        </dev/null | tr -d '\r'
+)
+
+# Replaces DEST with NEW when they differ, keeping the old file beside it.
+install_copy() {
+    local new="$1" dest="$2" backup
+    if cmp -s "$new" "$dest"; then
+        printf '%s is up to date\n' "$dest"
+        return
+    fi
+    if [[ -e $dest ]]; then
+        backup="$dest.$(date +%Y%m%d%H%M%S).bak"
+        cp -- "$dest" "$backup"
+        printf 'Saved the old %s as %s\n' "${dest##*/}" "$backup"
+    fi
+    cp -- "$new" "$dest"
+    printf 'Wrote %s\n' "$dest"
+}
+
+profile="$(winps '$env:USERPROFILE')" || profile=""
+if [[ -z $profile ]]; then
+    printf 'Cannot run PowerShell on Windows; is WSL interop enabled?\n' >&2
+    exit 1
+fi
+profile="$(wslpath -u "$profile")"
+local_app_data="$(wslpath -u "$(winps '$env:LOCALAPPDATA')")"
+
+# WezTerm runs on Windows and cannot reliably follow links into WSL, so it gets
+# a copy that opens this distribution.
+sed "s/@WSL_DISTRO_NAME@/${WSL_DISTRO_NAME-}/" "$wezterm_config" >"$tmp/wezterm.lua"
+install_copy "$tmp/wezterm.lua" "$profile/.wezterm.lua"
+
+# The terminal font, installed for this Windows user only, which needs no
+# administrator rights. Same release and checksum as the Fedora Sway external.
+font_dir="$local_app_data/Microsoft/Windows/Fonts"
+font_styles=(Regular Bold Italic BoldItalic)
+missing=()
+for style in "${font_styles[@]}"; do
+    font="IoskeleyMonoTermNerdFontMono-$style.ttf"
+    [[ -e "$font_dir/$font" || -e "$windows/Fonts/$font" ]] || missing+=("$font")
+done
+if ((${#missing[@]})); then
+    printf 'Installing IoskeleyMono Nerd Font on Windows\n'
+    curl -fsSL --retry 3 -o "$tmp/font.zip" \
+        https://github.com/ahatem/IoskeleyMono/releases/download/v2.1.0/IoskeleyMono-Term-NerdFont.zip
+    printf '%s  %s\n' 2eb905184e40602f6711d84c28448a0056a77de96881bbdee55b9595d40f2265 \
+        "$tmp/font.zip" | sha256sum --check --status
+    mkdir -p "$tmp/font" "$font_dir"
+    for font in "${missing[@]}"; do
+        unzip -q -j -o "$tmp/font.zip" "*/Normal/$font" -d "$tmp/font"
+        cp -- "$tmp/font/$font" "$font_dir/"
+    done
+    winps '
+        $key = "HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Fonts"
+        if (-not (Test-Path $key)) { New-Item $key -Force | Out-Null }
+        Get-ChildItem "$env:LOCALAPPDATA\Microsoft\Windows\Fonts" -Filter "IoskeleyMonoTermNerdFontMono-*.ttf" | ForEach-Object {
+            New-ItemProperty $key -Name "$($_.BaseName) (TrueType)" -Value $_.FullName -PropertyType String -Force | Out-Null
+        }'
+    printf 'Font installed; restart WezTerm to use it\n'
+fi
+
+# .wslconfig: set this repository's [wsl2] keys and keep every other setting.
+settings="$(grep -E '^[A-Za-z][A-Za-z0-9.]*[[:space:]]*=' "$wslconfig_settings")"
+wslconfig="$profile/.wslconfig"
+touch "$tmp/wslconfig.old"
+[[ ! -e $wslconfig ]] || cp -- "$wslconfig" "$tmp/wslconfig.old"
+awk -v settings="$settings" '
+    BEGIN {
+        n = split(settings, lines, "\n")
+        for (i = 1; i <= n; i++) {
+            k = lines[i]; sub(/[ \t]*=.*/, "", k); k = tolower(k)
+            value[k] = lines[i]; order[++m] = k
+        }
+    }
+    function flush(   i) {
+        for (i = 1; i <= m; i++)
+            if (!(order[i] in done)) { print value[order[i]]; done[order[i]] = 1 }
+    }
+    { sub(/\r$/, "") }
+    /^[ \t]*\[/ {
+        if (in_wsl2) flush()
+        in_wsl2 = tolower($0) ~ /^[ \t]*\[wsl2\][ \t]*$/
+    }
+    in_wsl2 && /=/ {
+        k = $0; sub(/^[ \t]*/, "", k); sub(/[ \t]*=.*/, "", k); k = tolower(k)
+        if (k in value) {
+            if (!(k in done)) { print value[k]; done[k] = 1 }
+            next
+        }
+    }
+    { print }
+    END {
+        if (in_wsl2) { flush(); exit }
+        for (i = 1; i <= m; i++) if (!(order[i] in done)) pending = 1
+        if (pending) { if (NR) print ""; print "[wsl2]"; flush() }
+    }
+' "$tmp/wslconfig.old" >"$tmp/wslconfig"
+if [[ -e $wslconfig ]] && diff -q <(tr -d '\r' <"$wslconfig") "$tmp/wslconfig" >/dev/null; then
+    printf '%s is up to date\n' "$wslconfig"
+else
+    install_copy "$tmp/wslconfig" "$wslconfig"
+    printf "Run 'wsl --shutdown' in PowerShell to apply it; it stops every running WSL distribution\n"
+fi
+
+# ~/Downloads is the Windows Downloads folder, where browsers save. A real
+# folder is never replaced; a link follows the Windows folder if it moved.
+link="$HOME/Downloads"
+if [[ -L $link || ! -e $link ]]; then
+    downloads="$(winps "(New-Object -ComObject Shell.Application).NameSpace('shell:Downloads').Self.Path")" || downloads=""
+    if [[ -n $downloads ]] && downloads="$(wslpath -u "$downloads")" && [[ -d $downloads ]]; then
+        if [[ "$(readlink -- "$link")" != "$downloads" ]]; then
+            ln -sfn -- "$downloads" "$link"
+            printf 'Linked %s to %s\n' "$link" "$downloads"
+        fi
+    else
+        printf 'Not linking %s: Windows Downloads folder not found\n' "$link" >&2
+    fi
+else
+    printf 'Leaving %s alone: it is a real folder, not a link\n' "$link"
+fi

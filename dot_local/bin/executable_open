@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# open: opens files, folders and URLs in their usual applications. Under WSL
+# those are the Windows ones; elsewhere, xdg-open's.
+#
+#   open                  the current folder
+#   open file dir ...     existing paths
+#   open example.com      anything else is a URL; https:// is added if missing
+
+set -u
+(($#)) || set -- .
+
+wsl=0
+grep -qsi microsoft "${DOTFILES_OSRELEASE:-/proc/sys/kernel/osrelease}" && wsl=1
+if ((wsl)); then
+    windows=$(wslpath -u 'C:\Windows') || exit
+elif ! command -v xdg-open >/dev/null; then
+    echo "open: xdg-open not found" >&2
+    exit 1
+fi
+
+status=0
+for arg; do
+    if [[ ! -e $arg && ! $arg =~ ^[A-Za-z][A-Za-z0-9+.-]*: ]]; then
+        arg="https://$arg"
+    fi
+    if ((!wsl)); then
+        xdg-open "$arg" || status=$?
+    elif [[ -e $arg ]]; then
+        # explorer.exe wants a Windows path and reports failure even when it
+        # works. Run from a Windows folder so it never sees a WSL one as cwd.
+        (cd "$windows" && ./explorer.exe "$(wslpath -w "$arg")") || true
+    else
+        # explorer.exe can mangle URLs with ? or &; the URL handler does not.
+        (cd "$windows" && System32/rundll32.exe url.dll,FileProtocolHandler "$arg") || status=$?
+    fi
+done
+exit "$status"

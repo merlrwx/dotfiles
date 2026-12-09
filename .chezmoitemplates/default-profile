@@ -1,0 +1,6 @@
+{{- /* Fedora gets the Sway desktop, except under WSL, where Windows owns the desktop. */ -}}
+{{- if and (eq .chezmoi.os "linux") (eq .chezmoi.osRelease.id "fedora") (ne (includeTemplate "wsl" .) "true") -}}
+fedora-sway
+{{- else -}}
+cli
+{{- end -}}

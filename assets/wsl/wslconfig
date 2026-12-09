@@ -1,0 +1,8 @@
+# Settings chezmoi merges into %USERPROFILE%\.wslconfig on the Windows host.
+# Other settings already there are kept. Apply with `wsl --shutdown` from
+# PowerShell, which stops every running WSL distribution.
+
+[wsl2]
+# Share the Windows network, so localhost works in both directions
+# (needs Windows 11 22H2 or later).
+networkingMode=mirrored

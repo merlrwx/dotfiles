@@ -1,0 +1,151 @@
+#!/usr/bin/env bash
+# WSL support against a fake Windows host: profile choice, clipboard, opener,
+# PATH, and the Windows-side WezTerm, font, .wslconfig and Downloads setup.
+
+set -euo pipefail
+
+repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+root="$(mktemp -d)"
+trap 'rm -rf -- "$root"' EXIT
+
+fail() {
+    printf 'FAIL: %s\n' "$*" >&2
+    exit 1
+}
+
+render() {
+    chezmoi --source "$repo_root" --override-data "$1" execute-template
+}
+
+# Profile: Fedora under WSL is a CLI host; Windows owns the desktop.
+[[ "$(render '{"wsl":true}' <<<'{{ includeTemplate "default-profile" . }}')" == cli ]] ||
+    fail 'WSL should default to the cli profile'
+[[ "$(render '{"wsl":false}' <<<'{{ includeTemplate "wsl" . }}')" == false ]] ||
+    fail 'wsl data key should override detection'
+for file in .chezmoi.toml.tmpl .chezmoiignore \
+    .chezmoiscripts/run_onchange_after_zz_install_gruvbox_desktop.tmpl \
+    .chezmoiscripts/run_onchange_after_install_fedora_sway_packages.tmpl; do
+    grep -Fq 'includeTemplate "default-profile"' "$repo_root/$file" ||
+        fail "$file does not use the shared default profile"
+done
+cli_managed="$(chezmoi --source "$repo_root" --override-data '{"profile":"cli"}' managed)"
+for path in .local/bin/pbcopy .local/bin/pbpaste .local/bin/open \
+    .chezmoiscripts/configure_wsl; do
+    grep -Fxq "$path" <<<"$cli_managed" || fail "cli profile does not manage $path"
+done
+
+# A fake Windows host: wslpath maps C:\ to $root/c, and the Windows programs
+# record what they were asked to do.
+bin="$root/bin" c="$root/c" home="$root/home"
+windows="$c/Windows"
+mkdir -p "$bin" "$home" "$windows/System32/WindowsPowerShell/v1.0" "$windows/Fonts" \
+    "$c/Users/me/Downloads" "$c/Users/me/AppData/Local/Microsoft/Windows/Fonts"
+cat >"$bin/wslpath" <<EOF
+#!/usr/bin/env bash
+if [[ \$1 == -w ]]; then printf 'W:%s\n' "\$2"; exit; fi
+path=\${2//\\\\//}
+printf '%s\n' "$c/\${path#C:/}"
+EOF
+cat >"$windows/System32/clip.exe" <<EOF
+#!/usr/bin/env bash
+cat >"$root/clip"
+EOF
+cat >"$windows/System32/rundll32.exe" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"$root/opened"
+EOF
+cat >"$windows/explorer.exe" <<EOF
+#!/usr/bin/env bash
+printf 'explorer %s\n' "\$*" >>"$root/opened"
+exit 1
+EOF
+cat >"$windows/System32/WindowsPowerShell/v1.0/powershell.exe" <<EOF
+#!/usr/bin/env bash
+command="\${*: -1}"
+case \$command in
+*Get-Clipboard*) printf 'h\xc3\xa9llo\r\nworld' ;;
+*Shell.Application*) printf 'C:\\\\Users\\\\me\\\\Downloads\r\n' ;;
+*New-ItemProperty*) printf 'registered\n' >>"$root/fonts" ;;
+*LOCALAPPDATA*) printf 'C:\\\\Users\\\\me\\\\AppData\\\\Local\r\n' ;;
+*USERPROFILE*) printf 'C:\\\\Users\\\\me\r\n' ;;
+esac
+EOF
+chmod +x "$bin/wslpath" "$windows/System32/clip.exe" "$windows/System32/rundll32.exe" \
+    "$windows/explorer.exe" "$windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+printf '6.6.87.2-microsoft-standard-WSL2\n' >"$root/osrelease"
+wsl_env=(env HOME="$home" PATH="$bin:/usr/bin:/bin" DOTFILES_OSRELEASE="$root/osrelease")
+scripts="$repo_root/dot_local/bin"
+
+# Clipboard: clip.exe gets UTF-16, and pastes come back as UTF-8 Unix text.
+printf 'h\xc3\xa9llo' | "${wsl_env[@]}" "$scripts/executable_pbcopy"
+[[ "$(od -An -tx1 "$root/clip" | tr -d ' \n')" == 6800e9006c006c006f00 ]] ||
+    fail 'pbcopy did not send UTF-16LE to clip.exe'
+[[ "$("${wsl_env[@]}" "$scripts/executable_pbpaste" | od -An -tx1 | tr -d ' \n')" == \
+    "$(printf 'h\xc3\xa9llo\nworld' | od -An -tx1 | tr -d ' \n')" ]] ||
+    fail 'pbpaste did not print UTF-8 with Unix line ends'
+grep -Fq '~/.local/bin/pbpaste' "$repo_root/dot_config/nvim/lua/config/clipboard.lua" ||
+    fail 'Neovim does not use pbpaste under WSL'
+
+# open: URLs go to the Windows URL handler, paths to Explorer.
+(cd "$home" && "${wsl_env[@]}" "$scripts/executable_open" example.com 'https://a.test/?q=1&b=2' .) ||
+    fail 'open failed'
+printf '%s\n' 'url.dll,FileProtocolHandler https://example.com' \
+    'url.dll,FileProtocolHandler https://a.test/?q=1&b=2' "explorer W:." |
+    diff -u - "$root/opened" || fail 'open did not hand things to Windows'
+
+# Bash drops the Windows folders from PATH and opens links on Windows.
+shell_state="$("${wsl_env[@]}" PATH="/usr/bin:/mnt/c/Windows/system32:/bin:/mnt/c/Program Files/x" \
+    SSH_AUTH_SOCK=/dev/null PS1= PROMPT_COMMAND=: \
+    bash --rcfile "$repo_root/dot_bashrc" -ic 'printf "%s|%s\n" "$PATH" "$BROWSER"' 2>/dev/null)"
+[[ $shell_state != *"/mnt/c/"* ]] || fail "Windows folders remain in PATH: $shell_state"
+[[ $shell_state == *"|$home/.local/bin/open" ]] || fail "BROWSER is not open: $shell_state"
+
+# The WezTerm config parses and pastes like Windows Terminal.
+wezterm_lua="$repo_root/assets/wsl/wezterm.lua"
+nvim --headless -u NONE -c "lua assert(loadfile('$wezterm_lua'))" -c qa ||
+    fail 'wezterm.lua does not parse'
+for expected in "key = 'v', mods = 'CTRL', action = act.PasteFrom 'Clipboard'" \
+    "button = 'Right'" "'IoskeleyMonoTerm Nerd Font Mono'" "'@WSL_DISTRO_NAME@'"; do
+    grep -Fq "$expected" "$wezterm_lua" || fail "wezterm.lua is missing: $expected"
+done
+
+# Windows-side setup, with the font already present so nothing is downloaded.
+script="$root/configure-wsl"
+render '{"wsl":true}' <"$repo_root/.chezmoiscripts/run_onchange_after_configure_wsl.tmpl" >"$script"
+[[ "$(head -n 1 "$script")" == '#!/usr/bin/env bash' ]] || fail 'WSL script has no leading shebang'
+[[ "$(render '{"wsl":false}' <"$repo_root/.chezmoiscripts/run_onchange_after_configure_wsl.tmpl" |
+    bash 2>&1)" == "" ]] || fail 'WSL script should do nothing off WSL'
+for style in Regular Bold Italic BoldItalic; do
+    : >"$c/Users/me/AppData/Local/Microsoft/Windows/Fonts/IoskeleyMonoTermNerdFontMono-$style.ttf"
+done
+printf '[wsl2]\r\nmemory=8GB\r\nnetworkingMode=nat\r\n\r\n[experimental]\r\nautoMemoryReclaim=gradual\r\n' \
+    >"$c/Users/me/.wslconfig"
+"${wsl_env[@]}" WSL_DISTRO_NAME=FedoraLinux-43 bash "$script" >"$root/first.log" ||
+    fail "WSL script failed: $(cat "$root/first.log")"
+grep -Fxq "local distribution = 'FedoraLinux-43'" "$c/Users/me/.wezterm.lua" ||
+    fail 'wezterm.lua does not open this distribution'
+printf '%s\n' '[wsl2]' 'memory=8GB' 'networkingMode=mirrored' '' '[experimental]' \
+    'autoMemoryReclaim=gradual' | diff -u - "$c/Users/me/.wslconfig" ||
+    fail '.wslconfig merge lost or misplaced a setting'
+compgen -G "$c/Users/me/.wslconfig.*.bak" >/dev/null || fail 'old .wslconfig was not backed up'
+[[ "$(readlink "$home/Downloads")" == "$c/Users/me/Downloads" ]] ||
+    fail '~/Downloads does not link to the Windows Downloads folder'
+[[ ! -e "$root/fonts" ]] || fail 'an installed font was installed again'
+
+"${wsl_env[@]}" WSL_DISTRO_NAME=FedoraLinux-43 bash "$script" >"$root/second.log"
+[[ "$(grep -c 'is up to date' "$root/second.log")" == 2 ]] ||
+    fail "second run was not a no-op: $(cat "$root/second.log")"
+
+rm "$c/Users/me/.wslconfig"
+"${wsl_env[@]}" bash "$script" >/dev/null
+printf '%s\n' '[wsl2]' 'networkingMode=mirrored' | diff -u - "$c/Users/me/.wslconfig" ||
+    fail 'a new .wslconfig is wrong'
+grep -Fq "config.default_prog = { 'wsl.exe', '--cd', '~' }" "$c/Users/me/.wezterm.lua" ||
+    fail 'wezterm.lua lost its fallback without a distribution name'
+
+mkdir "$root/real-downloads-home" && mkdir "$root/real-downloads-home/Downloads"
+"${wsl_env[@]}" HOME="$root/real-downloads-home" bash "$script" >/dev/null
+[[ -d "$root/real-downloads-home/Downloads" && ! -L "$root/real-downloads-home/Downloads" ]] ||
+    fail 'a real ~/Downloads folder was replaced'
+
+printf 'WSL checks passed.\n'

@@ -231,7 +231,7 @@ if ! bash -n <<<"$rendered_pi_installer" || \
     printf 'Pi installer should use the managed Node.js runtime and official installer.\n' >&2
     exit 1
 fi
-grep -Fq 'powershell.exe' "$repo_root/dot_config/nvim/lua/config/clipboard.lua"
+grep -Fq '~/.local/bin/pbpaste' "$repo_root/dot_config/nvim/lua/config/clipboard.lua"
 grep -Fq 'vim.g.clipboard = "osc52"' "$repo_root/dot_config/nvim/lua/config/clipboard.lua"
 grep -Fq 'vim.opt.clipboard = "unnamedplus"' "$repo_root/dot_config/nvim/lua/config/options.lua"
 grep -Fq 'dark = "gruvbox-material"' "$repo_root/dot_config/yazi/theme.toml"

@@ -1,0 +1,8 @@
+{{- /* Prints "true" under WSL, else "false". Data key wsl overrides detection. */ -}}
+{{- if hasKey . "wsl" -}}
+{{- .wsl -}}
+{{- else if and (eq .chezmoi.os "linux") (contains "microsoft" (lower (.chezmoi.kernel.osrelease | default ""))) -}}
+true
+{{- else -}}
+false
+{{- end -}}
