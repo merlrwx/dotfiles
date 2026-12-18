@@ -129,6 +129,16 @@ if command -v mise >/dev/null 2>&1; then
     eval "$(mise activate bash)"
 fi
 
+# fzf key bindings: Ctrl-T (files), Ctrl-R (history), Alt-C (directories).
+if command -v fzf >/dev/null 2>&1; then
+    eval "$(fzf --bash)"
+fi
+
+# zoxide: `z` and `zi` jump to frecent directories. `cd` stays the shell builtin.
+if command -v zoxide >/dev/null 2>&1; then
+    eval "$(zoxide init bash)"
+fi
+
 # Shared guarded aliases are available on the host and in DevPod.
 if [[ -r "$HOME/.config/bash/aliases" ]]; then
     source -- "$HOME/.config/bash/aliases"

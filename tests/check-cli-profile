@@ -200,10 +200,13 @@ grep -Fxq 'min_version = "2026.10.5"' "$repo_root/dot_config/mise/config.toml"
 grep -Fxq 'minimum_release_age = "7d"' "$repo_root/dot_config/mise/config.toml"
 grep -Fxq 'pin = true' "$repo_root/dot_config/mise/config.toml"
 grep -Fxq 'lockfile = true' "$repo_root/dot_config/mise/config.toml"
-if grep -Eq '^zoxide[[:space:]]*=' "$repo_root/dot_config/mise/config.toml"; then
-    printf 'mise config still installs zoxide.\n' >&2
+grep -Eq '^zoxide = "[0-9]' "$repo_root/dot_config/mise/config.toml"
+if grep -Eq 'zoxide init bash --cmd cd|alias cd=|alias cd ' "$repo_root/dot_bashrc"; then
+    printf 'zoxide must not replace cd.\n' >&2
     exit 1
 fi
+grep -Fq 'eval "$(zoxide init bash)"' "$repo_root/dot_bashrc"
+grep -Fq 'eval "$(fzf --bash)"' "$repo_root/dot_bashrc"
 for package in file build-essential gcc make unzip; do
     if ! grep -Fq "$package" "$cli_dependencies_script"; then
         printf 'CLI dependency installer is missing system package: %s\n' "$package" >&2
