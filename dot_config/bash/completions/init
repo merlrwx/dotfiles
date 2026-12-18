@@ -1,6 +1,16 @@
 # Register cheap dispatchers at startup. Generate and parse native completion
 # scripts only on explicit completion, reusing them across shells until the
 # executable changes. Never invoke the interactive herdr() launcher here.
+# Most tools print their bash script with `completion bash`; these are the
+# exceptions. Each runs only when Tab is pressed, never at shell startup.
+__dotfiles_completion_script() {
+    case $2 in
+        glab) "$1" completion -s bash ;;
+        uv) "$1" generate-shell-completion bash ;;
+        *) "$1" completion bash ;;
+    esac
+}
+
 __dotfiles_load_completion() {
     local tool=$1 executable resolved cache_dir cache_file cache_key temporary_file generated
     executable="$(type -P "$tool" 2>/dev/null)" || return 1
@@ -28,7 +38,7 @@ __dotfiles_load_completion() {
 
     if command mkdir -p -- "$cache_dir" 2>/dev/null &&
         temporary_file=$(command mktemp "$cache_dir/.$tool.XXXXXXXX" 2>/dev/null); then
-        if "$executable" completion bash >"$temporary_file" 2>/dev/null &&
+        if __dotfiles_completion_script "$executable" "$tool" >"$temporary_file" 2>/dev/null &&
             [[ -s $temporary_file ]] && command bash -n "$temporary_file" 2>/dev/null; then
             if command mv -f -- "$temporary_file" "$cache_file" 2>/dev/null; then
                 source -- "$cache_file"
@@ -44,7 +54,7 @@ __dotfiles_load_completion() {
     fi
 
     # Read-only or unavailable cache: generate for this shell only.
-    generated=$("$executable" completion bash 2>/dev/null) || return 1
+    generated=$(__dotfiles_completion_script "$executable" "$tool" 2>/dev/null) || return 1
     [[ -n $generated ]] || return 1
     command bash -n <<<"$generated" 2>/dev/null || return 1
     eval "$generated"
@@ -53,7 +63,7 @@ __dotfiles_load_completion() {
 __dotfiles_complete() {
     local tool=${1##*/} variable provider registration
     [[ $tool != k ]] || tool=kubectl
-    case $tool in kubectl|devpod|herdr|flux|mise) ;; *) return 0 ;; esac
+    case $tool in kubectl|devpod|herdr|flux|mise|gh|glab|chezmoi|uv|helm|fj) ;; *) return 0 ;; esac
     COMPREPLY=()
     # ble.sh can request programmable completion while typing. Keep CLI and
     # live-resource lookups on explicit Tab; history suggestions remain enabled.
@@ -168,7 +178,7 @@ __dotfiles_herdr_complete() {
     done
 }
 
-for __dotfiles_completion_tool in kubectl devpod herdr flux mise; do
+for __dotfiles_completion_tool in kubectl devpod herdr flux mise gh glab chezmoi uv helm fj; do
     if type -P "$__dotfiles_completion_tool" >/dev/null 2>&1; then
         unset "__dotfiles_completion_$__dotfiles_completion_tool"
         complete -o default -F __dotfiles_complete "$__dotfiles_completion_tool"

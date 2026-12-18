@@ -16,3 +16,7 @@ else
     alias la='command ls --color=auto -lAh'
     alias lla='command ls --color=auto -lha'
 fi
+
+if command -v lazygit >/dev/null 2>&1; then
+    alias lg='lazygit'
+fi
