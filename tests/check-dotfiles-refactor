@@ -21,7 +21,7 @@ assert config["settings"]["pin"] is True
 assert config["settings"]["lockfile"] is True
 assert config["settings"]["minimum_release_age"] == "7d"
 assert set(config["settings"]["lockfile_platforms"]) == {"linux-x64", "linux-arm64"}
-assert lock["lockfile_version"] == 3
+assert lock["lockfile_version"] == 5
 assert set(lock["tools"]) == set(config["tools"])
 for name, requested in config["tools"].items():
     assert isinstance(requested, str) and requested != "latest", name
