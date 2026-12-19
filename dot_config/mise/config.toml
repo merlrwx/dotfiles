@@ -32,6 +32,8 @@ uv = "0.13.14"
 aws = "2.43.7"
 gcloud = "595.0.0"
 "forgejo:forgejo-contrib/forgejo-cli" = "0.7.0"
+vault = "2.2.2"
+bitwarden = "2026.11.2"
 
 [settings]
 pin = true
