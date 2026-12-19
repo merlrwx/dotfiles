@@ -24,10 +24,10 @@ install -Dm0644 "$dotfiles_root/dot_config/bash/completions/init" \
     "$HOME/.config/bash/completions/init"
 install -Dm0644 "$dotfiles_root/dot_config/mise/config.toml" "$mise_config"
 install -Dm0644 "$dotfiles_root/dot_config/mise/mise.lock" "$mise_lock"
-if [[ -d "$dotfiles_root/dot_config/mise/dot_mise/locks" ]]; then
-    mkdir -p "$HOME/.config/mise/.mise/locks"
-    cp -a "$dotfiles_root/dot_config/mise/dot_mise/locks/." \
-        "$HOME/.config/mise/.mise/locks/"
+if [[ -d "$dotfiles_root/dot_config/mise/locks" ]]; then
+    mkdir -p "$HOME/.config/mise/locks"
+    cp -a "$dotfiles_root/dot_config/mise/locks/." \
+        "$HOME/.config/mise/locks/"
 fi
 
 # ~~~~~~~~~~~~~~~ Shared Mise tools and Neovim config ~~~~~~~~~~~~~~~~~~~~~~~~

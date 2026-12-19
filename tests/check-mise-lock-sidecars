@@ -12,8 +12,8 @@ mkdir -p "$test_source/dot_config" "$test_home"
 cp -a "$repo_root/dot_config/mise" "$test_source/dot_config/mise"
 chezmoi --source "$test_source" --destination "$test_home" apply
 
-source_sidecars="$repo_root/dot_config/mise/dot_mise/locks/pipx-copier/9.19.1"
-applied_sidecars="$test_home/.config/mise/.mise/locks/pipx-copier/9.19.1"
+source_sidecars="$repo_root/dot_config/mise/locks/pipx-copier/9.19.1"
+applied_sidecars="$test_home/.config/mise/locks/pipx-copier/9.19.1"
 for sidecar in pyproject.toml uv.lock; do
     if [[ ! -f "$applied_sidecars/$sidecar" ]]; then
         printf 'chezmoi did not apply Mise Copier lock sidecar: %s\n' "$sidecar" >&2
