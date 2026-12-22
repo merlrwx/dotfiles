@@ -20,7 +20,8 @@ refers to Codex's own agents.
 | `.agent/PROGRESS.md` | Short checkpoint rewritten at meaningful milestones |
 | `.agent/VERIFY` | Optional goal-specific executable verifier |
 | `.agent/ACTIVE` | Goal identity, continuation owner, verifier digest/mode and pinned inputs |
-| `.agent/COMPLETE` | Structured receipt written after verification |
+| `.agent/SESSION` | Owning session and continuation budget used |
+| `.agent/COMPLETE` | Structured receipt written after verification, including the verified file tree |
 | `.agent/PAUSE`, `.agent/BLOCKED.md` | Intentional suspension and recovery information |
 
 State stays local via Git's exclude file. A normal single-agent task can use its
@@ -47,12 +48,19 @@ checks. If the task changes tests, use independent fixed assertions and review
 the changed checks. The CLI checks inputs both before and after verification.
 
 `status --json` is the shared lifecycle API used by worker collection, the Codex
-hook, and Pi. Its `status` is active, paused, blocked, complete, inactive or invalid;
+hook, and Pi. Its `status` is active, paused, blocked, complete, stale, inactive or invalid;
 `continue` is true only for valid active state. Empty, conflicting, escaped or
 malformed markers are invalid, not proof of completion. Completion receipts
 bind the goal and verification inputs; a matching receipt recovers an interrupted
 final ACTIVE removal. This is consistency validation, not a cryptographic boundary
 against an agent that can rewrite all local files.
+
+`stale` means files changed after verification; run `agent-goal complete` again to
+verify them. Committing the verified files does not make a receipt stale. Ignored
+files are not compared, and receipts from before this check stay `complete`.
+
+A verifier is stopped, with its child processes, after `AGENT_VERIFY_TIMEOUT` seconds
+(default 3600; 0 disables the limit).
 
 Legacy ACTIVE records can finish through the new CLI. Old plain-text COMPLETE
 markers are unverified: preserve them as historical evidence and explicitly
@@ -71,10 +79,30 @@ workflow upgrade. Fresh configs seed `features.goals = true`. Existing configs
 are preserved; use `codex features list` to inspect the installed capability.
 See [native goals](https://learn.chatgpt.com/docs/use-cases/follow-goals).
 
-The old `--continuation hook` mode remains for compatibility. Its repeat-stop
+In Codex, the old `--continuation hook` mode remains for compatibility. Its repeat-stop
 guard allows a reminder and avoids repeated hook injection. It is not the
 persistent implementation loop. Native goals are the default for managed Codex
 workers; their launcher submits the `/goal` command explicitly.
+
+## Claude Code persistence and budgets
+
+Claude Code uses `--continuation hook`. The Stop hook continues the goal after every
+stop until it completes, is blocked or paused, or uses its budget. Claude Code
+separately ends a turn after 8 consecutive continuations without a tool call.
+
+| Budget | Applies to | Default |
+| --- | --- | --- |
+| `--max-turns N` | `hook` | 50 continuations |
+| `--max-minutes N` | `hook`, `pi` | none |
+
+An exhausted budget reports `paused` with `budget_exhausted`; the turn in progress may
+still run `agent-goal complete`. `agent-goal resume` grants a new budget. Codex
+native goals have their own budget, so `start` rejects these options for them.
+
+The session that starts a goal owns it, and other sessions in the worktree are not
+told to continue it. To move a goal to a new session, including after `/clear`, run
+`agent-goal claim` there. Claiming does not renew the budget. `agent-goal claim
+--release` leaves the goal to the next session that stops in the worktree.
 
 ## Pi, Claude, and skill routing
 
@@ -94,8 +122,8 @@ to establish durable local behavior.
 
 Pi supports Anthropic providers: authenticate with `/login` and select an
 available model with `/model`. Claude in Pi uses Pi's tools and extension.
-Claude Code is a separate process Herdr can launch; this custom autonomous
-workflow has not added a Claude Code continuation adapter. Model sign-in stays
+Claude Code is a separate process Herdr can launch; the managed Stop hook
+is its continuation adapter. Model sign-in stays
 local and is never copied between harnesses.
 
 ## Organization goals and authority

@@ -279,7 +279,8 @@ def completion_receipt(root, record, task):
     # The host harness owns versioned receipt and pinned-input validation.
     state = decode(execute(['agent-goal', 'status', '--json'], cwd=root))
     require(type(state) is dict, 'invalid lifecycle observation')
-    return (state.get('status') == 'complete' and state.get('verifier') == record['verifier']
+    # A stale receipt is still this task's; collection reruns the verifier on the edits.
+    return (state.get('status') in ('complete', 'stale') and state.get('verifier') == record['verifier']
             and state.get('verifier_sha256') == record['verifier_sha256']
             and state.get('goal_sha256') == record['goal_sha256']
             and bool(task.get('goal_id')) and state.get('goal_id') == task['goal_id']
@@ -419,7 +420,7 @@ def collect(cfg, record):
     patch_path = Path(cfg['state_root']) / 'runs' / record['run_id'] / (record['name'] + '.patch')
     require(receipt.get('patch_path') == str(patch_path), 'unexpected patch location')
     require(patch_path.stat().st_size <= MAX_OUTPUT // 2, 'patch exceeds transport limit')
-    patch = patch_path.read_text()
+    patch = patch_path.read_bytes().decode('utf-8')
     require(digest(patch.encode()) == receipt.get('patch_sha256'), 'patch digest mismatch')
     # Inspect changed paths independently, including untracked files, using a private index.
     root = Path(record['worktree'])

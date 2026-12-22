@@ -102,8 +102,8 @@ An unfinished task returns `ready: false`. A completed task needs the saved
 manifest, no ACTIVE marker, a completion receipt naming the selected verifier,
 and an unchanged executable verifier. Versioned receipts are validated by the
 installed `agent-goal status --json`, including the original goal digest and
-activation identity. `agent-worker collect` reruns that
-verifier. The transport checks the collected patch hash and compares the patch
+activation identity. Files may have changed since the receipt (`stale`), so
+`agent-worker collect` reruns that verifier. The transport checks the collected patch hash and compares the patch
 and changed paths with an independent private Git index. Out-of-scope changes
 or symlink escapes reject collection. A ready reply contains the bounded patch
 and its SHA-256; repeated collection returns the saved snapshot. Patches larger

@@ -40,8 +40,11 @@ acceptance assertions fixed and review the changed tests.
   extension consumes the same lifecycle validator; only one implementation
   agent may occupy an active-goal worktree.
 - **Claude Code:** use `agent-goal start --continuation hook --verify PATH`. The
-  managed Stop hook asks Claude to continue once per stop; resume the goal from
-  `.agent/PROGRESS.md` when a session ends before `agent-goal complete`.
+  managed Stop hook continues the owning session after each stop until the goal
+  finishes or uses its budget (`--max-turns`, default 50; `--max-minutes`). When
+  taking over in a new session, run `agent-goal claim` and read
+  `.agent/PROGRESS.md`. Only the user decides to renew an exhausted budget with
+  `agent-goal resume`.
 - **Older Codex:** `--continuation hook` is a compatibility reminder with one
   repeat-stop guard, not an unbounded persistence guarantee. Prefer native goals.
 
@@ -68,7 +71,8 @@ active verifier and its pinned inputs; failed checks require further work.
 
 Run `agent-goal complete` after reviewing the diff and acceptance evidence.
 Only then mark a native goal achieved. Invalid/legacy completion markers do not
-prove success. Use `agent-goal block --reason ... --evidence ... --attempted ...
+prove success; `stale` means files changed after verification, so run
+`agent-goal complete` again. Use `agent-goal block --reason ... --evidence ... --attempted ...
 --unblock ...` only for an unavailable external dependency; ordinary difficulty
 is not a blocker. The user can interrupt or pause; `agent-goal resume` resumes a
 paused/blocked local contract. Use CLI `--help` for command details.

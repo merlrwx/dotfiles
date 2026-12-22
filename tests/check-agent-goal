@@ -72,10 +72,14 @@ printf 'agent-goal checks passed.\n'
 
 python3 - "$agent_goal" <<'PY'
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
+
+os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
 
 cli = sys.argv[1]
 
@@ -243,6 +247,100 @@ with tempfile.TemporaryDirectory(prefix="agent-goal-regressions-") as temporary:
     helper.write_text("changed after completion\n")
     status("invalid")
     run("complete", ok=False)
+
+    # A receipt covers the verified files, however they are later committed.
+    reset("#!/bin/sh\ngrep -q good result\n")
+    result_file = root / "result"
+    result_file.write_text("good\n")
+    objects = sorted((root / ".git/objects").rglob("*"))
+    run("complete")
+    status("complete")
+    assert sorted((root / ".git/objects").rglob("*")) == objects, "inspection must not write objects"
+    subprocess.run(["git", "-C", str(root), "add", "result", "verify"], check=True)
+    subprocess.run(["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                    "commit", "-qm", "result"], check=True)
+    status("complete")
+    result_file.write_text("baad\n")  # Same size, to exercise Git's racy-index check.
+    status("stale")
+    run("complete", ok=False)
+    status("stale")
+    result_file.write_text("good again\n")
+    status("stale")
+    run("complete")
+    status("complete")
+    receipt = json.loads(complete.read_text())
+    del receipt["tree"]  # Receipts from earlier releases stay valid.
+    complete.write_text(json.dumps(receipt))
+    result_file.write_text("later\n")
+    status("complete")
+
+    # A verifier that hangs is stopped with everything it started.
+    survivor = root / "survivor"
+    reset("#!/bin/sh\n(sleep 2; touch survivor) &\nsleep 30\n")
+    os.environ["AGENT_VERIFY_TIMEOUT"] = "0.3"
+    assert "exceeded" in run("complete", ok=False).stderr
+    os.environ.pop("AGENT_VERIFY_TIMEOUT")
+    status("active")
+    time.sleep(2.2)
+    assert not survivor.exists()
+
+    def stop(session, *, repeated=False, claude=True):
+        env = {**os.environ, **({"CLAUDE_CODE_SESSION_ID": session} if claude else {})}
+        output = subprocess.run([cli, "hook-stop"], cwd=root, text=True, capture_output=True, env=env, check=True,
+                                input=json.dumps({"cwd": str(root), "session_id": session, "stop_hook_active": repeated}))
+        return json.loads(output.stdout)
+
+    def blocks(*args, **options):
+        return stop(*args, **options).get("decision") == "block"
+
+    # Claude keeps going until the turn budget pauses the goal; Codex gets one retry.
+    reset("#!/bin/sh\nexit 0\n", "--max-turns", "3")
+    assert blocks("one") and blocks("one", repeated=True) and blocks("one", repeated=True)
+    assert "turn budget" in stop("one", repeated=True)["systemMessage"]
+    assert "turn budget" in status("paused")["budget_exhausted"]
+    run("resume")
+    assert status("active")["continuations"] == 0
+    assert blocks("one", repeated=True)
+    reset()
+    assert blocks("codex", claude=False)
+    assert not blocks("codex", claude=False, repeated=True)
+
+    # Only the owning session continues, until another one claims the goal.
+    reset()
+    assert blocks("one")
+    assert "another session" in stop("two")["systemMessage"]
+    assert stop("two", repeated=True) == {}
+    os.environ["CLAUDE_CODE_SESSION_ID"] = "two"
+    run("claim")
+    assert status("active")["continuations"] == 1, "claiming must not renew the budget"
+    assert blocks("two") and not blocks("one")
+    run("claim", "--release")
+    assert blocks("three") and not blocks("two")
+    reset()
+    assert blocks("two") and not blocks("one"), "starting a goal claims it"
+    os.environ.pop("CLAUDE_CODE_SESSION_ID")
+
+    # Time budgets apply to every reader, but the last turn may still finish.
+    for owner in ("hook", "pi"):
+        reset("#!/bin/sh\nexit 0\n", "--continuation", owner, "--max-minutes", "5")
+        status("active")
+        session = json.loads((state / "SESSION").read_text())
+        session["window_started_at"] = "2020-01-01T00:00:00+00:00"
+        (state / "SESSION").write_text(json.dumps(session))
+        assert "time budget" in status("paused")["budget_exhausted"]
+        assert not blocks("one")
+        run("complete")
+        status("complete")
+    reset()
+    (state / "SESSION").write_text("{bad")
+    status("invalid")
+    for path in state.iterdir():
+        path.unlink()
+    goal.write_text("Goal\n")
+    for options in (("--continuation", "native", "--max-minutes", "5"), ("--continuation", "pi", "--max-turns", "5"),
+                    ("--max-turns", "0")):
+        run("start", "--allow-dirty", "--verify", "verify", *options, ok=False)
+        assert not active.exists()
 
     reset("#!/bin/sh\nexit 3\n")
     run("complete", ok=False)
