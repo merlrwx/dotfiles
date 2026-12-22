@@ -118,7 +118,7 @@ with TemporaryDirectory(prefix="agent-worker-check-") as temporary:
     fake_state = temp / "herdr.json"
     fake_herdr = fake_bin / "herdr"
     fake_herdr.write_text("""#!/usr/bin/env python3
-import json, os, subprocess, sys
+import json, os, subprocess, sys, time
 from pathlib import Path
 
 state_file = Path(os.environ['FAKE_HERDR_STATE'])
@@ -148,6 +148,11 @@ elif args[:2] == ['worktree', 'create']:
     base = option('--base')
     path = option('--path')
     label = option('--label')
+    git_dirs = subprocess.run(['git', '-C', repo, 'rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir'],
+        check=True, text=True, capture_output=True).stdout.split()
+    if git_dirs[0] != git_dirs[1]:
+        print(json.dumps({'error': {'code': 'linked_worktree_source'}}), file=sys.stderr)
+        raise SystemExit(1)
     subprocess.run(['git', '-C', repo, 'worktree', 'add', '-q', '-b', branch, path, base], check=True)
     state["sequence"] = state.get("sequence", 0) + 1
     workspace_id = f"test-w{state['sequence']}"
@@ -176,6 +181,12 @@ elif args[:2] == ['agent', 'prompt']:
     state['agents'][name]['prompt'] = args[3]
     state_file.write_text(json.dumps(state))
     print(json.dumps({'ok': True}))
+elif args[:2] == ['agent', 'wait']:
+    deadline = time.monotonic() + int(option('--timeout')) / 1000
+    while json.loads(state_file.read_text())['agents'][args[2]]['agent_status'] == 'working':
+        if time.monotonic() >= deadline:
+            raise SystemExit('timed out')
+        time.sleep(0.05)
 elif args[:2] == ['agent', 'get']:
     print(json.dumps({'result': {'agent': state['agents'][args[2]]}}))
 elif args[:2] == ['agent', 'read']:
@@ -787,5 +798,92 @@ else:
     assert call_worker("cleanup", "uncreated", "--run-id", "gone", check=False).returncode != 0
     call_worker("cleanup", "uncreated", "--run-id", "gone", "--abandon")
     assert json.loads(gone_manifest.read_text())["tasks"]["uncreated"]["cleaned_at"]
+
+    # Patches are bytes: CRLF and other encodings survive collection and integration.
+    (repo / "crlf.txt").write_bytes(b"one\r\ntwo\r\n")
+    git(repo, "add", "crlf.txt")
+    git(repo, "commit", "-qm", "test: CRLF baseline")
+    encoded = json.loads(call_worker("spawn", "--run-id", "bytes", "--repo", str(repo), "--name", "bytes",
+        "--goal", str(goals / "phase-01.md"), "--verify", str(verify_ok)).stdout)
+    encoded_root = Path(encoded["worktree"])
+    (encoded_root / "crlf.txt").write_bytes(b"one\r\nchanged\r\n")
+    (encoded_root / "latin1.txt").write_bytes(b"caf\xe9\n")
+    run([str(goal_cli), "complete"], cwd=encoded_root)
+    patch_path = json.loads(call_worker("collect", "bytes", "--run-id", "bytes").stdout)["patch_path"]
+    git(repo, "apply", "--index", patch_path)
+    git(repo, "commit", "-qm", "test: integrate bytes")
+    assert (repo / "crlf.txt").read_bytes() == b"one\r\nchanged\r\n"
+    call_worker("integrated", "bytes", "--run-id", "bytes", "--at", "HEAD", "--checkout", str(repo),
+                "--verify", "scripts/verify-a")
+
+    # wait reports verified workers and those that stopped without finishing.
+    environment["CLAUDE_CODE_SESSION_ID"] = "coordinator"
+    waiters = {name: json.loads(call_worker("spawn", "--run-id", "wait", "--repo", str(repo), "--name", name,
+        "--goal", str(goals / "phase-01.md"), "--verify", str(verify_ok), "--kind", "claude",
+        "--max-turns", "7", "--max-minutes", "90").stdout) for name in ("done", "stuck")}
+    environment.pop("CLAUDE_CODE_SESSION_ID")
+    done_root, stuck_root = (Path(waiters[name]["worktree"]) for name in ("done", "stuck"))
+    record = json.loads((done_root / ".agent/ACTIVE").read_text())
+    assert (record["max_turns"], record["max_minutes"]) == (7, 90)
+    assert json.loads((done_root / ".agent/SESSION").read_text())["session_id"] is None, "coordinator must not own it"
+    timed_out = call_worker("wait", "--run-id", "wait", "--timeout", "1", check=False)
+    assert timed_out.returncode == 1 and json.loads(timed_out.stdout)["timed_out"]
+
+    def wait_while(change, *args: str) -> dict:
+        process = subprocess.Popen([sys.executable, str(worker_script), "wait", "--run-id", "wait", "--timeout", "20", *args],
+                                   env=environment, stdout=subprocess.PIPE, text=True)
+        time.sleep(0.5)
+        assert process.poll() is None, "wait returned before anything changed"
+        change()
+        output = process.communicate(timeout=25)[0]
+        assert process.returncode == 0, output
+        return {item["name"]: item["outcome"] for item in json.loads(output)["settled"]}
+
+    def set_agent(name: str, status: str) -> None:
+        state = json.loads(fake_state.read_text())
+        state["agents"][waiters[name]["herdr_name"]]["agent_status"] = status
+        replacement = fake_state.with_suffix(".new")
+        replacement.write_text(json.dumps(state))
+        replacement.replace(fake_state)
+
+    def finish() -> None:
+        run([str(goal_cli), "complete"], cwd=done_root)
+        set_agent("done", "idle")
+
+    assert wait_while(finish) == {"done": "ready"}
+    assert wait_while(lambda: set_agent("stuck", "idle"), "stuck") == {"stuck": "attention"}
+    assert call_worker("wait", "missing", "--run-id", "wait", check=False).returncode != 0
+    # Budgets that a runtime cannot honour are refused instead of ignored.
+    for kind, option in (("codex", "--max-minutes"), ("pi", "--max-turns")):
+        refused = call_worker("spawn", "--run-id", "budget", "--repo", str(repo), "--name", "budget",
+            "--goal", str(goals / "phase-01.md"), "--verify", str(verify_ok), "--kind", kind, option, "5", check=False)
+        assert refused.returncode != 0 and "support" in refused.stderr
+
+    # Edits after completion are visible, and collection verifies them again.
+    (done_root / "late.txt").write_text("late\n")
+    stale = {item["name"]: item["stale"] for item in json.loads(call_worker("status", "--run-id", "wait").stdout)}
+    assert stale == {"done": True, "stuck": False}
+    call_worker("collect", "done", "--run-id", "wait")
+
+    # Prune lists by default and deletes only old archives of cleaned workers.
+    listed = json.loads(call_worker("prune", "--run-id", "three-phase").stdout)
+    assert listed["archives"] == [], "recent archives must be kept"
+    manifest = json.loads(manifest_path.read_text())
+    old = manifest["tasks"]["phase-01"]
+    old["cleaned_at"] = "2020-01-01T00:00:00+00:00"
+    manifest_path.write_text(json.dumps(manifest))
+    archive = Path(old["cleanup_proof"]["archive"])
+    recent = Path(manifest["tasks"]["phase-02"]["cleanup_proof"]["archive"])
+    listed = json.loads(call_worker("prune", "--run-id", "three-phase").stdout)
+    assert [item["name"] for item in listed["archives"]] == ["phase-01"] and archive.is_file()
+    call_worker("prune", "--run-id", "three-phase", "--delete")
+    assert not archive.exists() and recent.is_file() and Path(old["patch_path"]).is_file()
+    assert json.loads(call_worker("cleanup", "phase-01", "--run-id", "three-phase").stdout)["cleaned"]
+    outside = temp / "outside.tar"
+    outside.write_text("not an archive of this run")
+    manifest["tasks"]["phase-01"]["cleanup_proof"]["archive"] = str(outside)
+    manifest_path.write_text(json.dumps(manifest))
+    refused = call_worker("prune", "--run-id", "three-phase", "--delete", check=False)
+    assert refused.returncode != 0 and outside.is_file()
 
 print("agent-worker checks passed.")

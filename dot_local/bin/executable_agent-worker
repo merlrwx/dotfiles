@@ -11,13 +11,15 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 import tarfile
 import stat
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -34,6 +36,10 @@ REQUIRED_GOAL_HEADINGS = (
     "## verification",
     "## git workflow",
 )
+# Herdr answers from a local socket; creating or removing a large checkout is slower.
+HERDR_TIMEOUT = 120
+HERDR_WORKTREE_TIMEOUT = 600
+DEFAULT_VERIFY_TIMEOUT = 3600
 
 
 class WorkerError(RuntimeError):
@@ -51,14 +57,22 @@ def run(
     env: dict[str, str] | None = None,
     check: bool = True,
 ) -> subprocess.CompletedProcess[str]:
-    result = subprocess.run(
-        argv,
-        cwd=cwd,
-        env=env,
-        check=False,
-        text=True,
-        capture_output=True,
-    )
+    timeout = None
+    if argv[0] == "herdr":
+        timeout = HERDR_WORKTREE_TIMEOUT if argv[1] == "worktree" else HERDR_TIMEOUT
+    try:
+        result = subprocess.run(
+            argv,
+            cwd=cwd,
+            env=env,
+            check=False,
+            encoding="utf-8",
+            errors="replace",
+            capture_output=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise WorkerError(f"{' '.join(argv[:3])} timed out after {timeout}s; inspect before retrying.") from error
     if check and result.returncode:
         detail = result.stderr.strip() or result.stdout.strip() or f"exit code {result.returncode}"
         raise WorkerError(f"{' '.join(argv)} failed: {detail}")
@@ -67,6 +81,34 @@ def run(
 
 def git(root: Path, *args: str, check: bool = True, env: dict[str, str] | None = None) -> str:
     return run(["git", "-C", str(root), *args], env=env, check=check).stdout.strip()
+
+
+def diff_bytes(root: Path, base: str, env: dict[str, str]) -> bytes:
+    """Return a patch untouched: decoding would alter CRLF and reject other encodings."""
+    result = subprocess.run(["git", "-C", str(root), "diff", "--cached", "--binary", base],
+                            env=env, capture_output=True, check=False)
+    if result.returncode:
+        raise WorkerError(f"git diff failed: {result.stderr.decode(errors='replace').strip()}")
+    return result.stdout
+
+
+def run_verifier(verifier: Path, root: Path) -> None:
+    try:
+        timeout = float(os.environ.get("AGENT_VERIFY_TIMEOUT", DEFAULT_VERIFY_TIMEOUT))
+    except ValueError as error:
+        raise WorkerError("AGENT_VERIFY_TIMEOUT must be a number of seconds (0 disables it).") from error
+    process = subprocess.Popen([str(verifier)], cwd=root, encoding="utf-8", errors="replace",
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+    try:
+        output, errors = process.communicate(timeout=timeout if timeout > 0 else None)
+    except subprocess.TimeoutExpired as error:
+        raise WorkerError(f"{verifier} exceeded {timeout:g}s; set AGENT_VERIFY_TIMEOUT if it needs longer.") from error
+    finally:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+    if process.returncode:
+        raise WorkerError(f"{verifier} failed: {errors.strip() or output.strip() or f'exit code {process.returncode}'}")
 
 
 def require_herdr_context() -> None:
@@ -178,7 +220,7 @@ def goal_status(task: dict[str, Any]) -> dict[str, Any]:
         raise WorkerError("Invalid agent-goal status response.")
     if result.returncode or data.get("error"):
         return {**data, "status": "invalid"}
-    if data.get("status") in {"active", "paused", "blocked", "complete", "verified_complete"}:
+    if data.get("status") in {"active", "paused", "blocked", "complete", "stale", "verified_complete"}:
         if not task.get("goal_sha256") or data.get("goal_sha256") != task["goal_sha256"]:
             return {**data, "status": "invalid", "continue": False, "error": "Original task goal digest mismatch."}
         if task.get("goal_activated_at") and not task.get("goal_id"):
@@ -191,9 +233,11 @@ def goal_status(task: dict[str, Any]) -> dict[str, Any]:
     return data
 
 
-def task_state(task: dict[str, Any]) -> str:
-    data = goal_status(task)
-    if data["status"] in {"complete", "verified_complete"}:
+def task_state(task: dict[str, Any], data: dict[str, Any] | None = None) -> str:
+    data = data or goal_status(task)
+    # Later edits make a receipt stale. Collection reruns the verifier and cleanup
+    # compares the exact patch, so neither trusts the receipt for file contents.
+    if data["status"] in {"complete", "stale", "verified_complete"}:
         if (not data.get("verifier_sha256") or data.get("verifier") != task.get("verifier")
                 or data["verifier_sha256"] != task.get("verifier_sha256")):
             return "invalid"
@@ -260,6 +304,16 @@ def repo_root(path: str) -> Path:
     return root
 
 
+def main_checkout(root: Path) -> Path:
+    """Herdr creates worktrees only from the repository's main checkout."""
+    entry = git(root, "worktree", "list", "--porcelain").split("\n\n")[0].splitlines()
+    main = Path(entry[0].removeprefix("worktree "))
+    if "bare" in entry or not main.is_dir():
+        return root
+    top = git(main, "rev-parse", "--show-toplevel", check=False)
+    return main if top and Path(top).resolve() == main.resolve() else root
+
+
 def resolve_verifier(root: Path, base_commit: str, value: str) -> tuple[str, Path, bool]:
     source = Path(value)
     source = source.resolve() if source.is_absolute() else (root / source).resolve()
@@ -288,6 +342,12 @@ def resolve_agent_goal() -> str:
     if installed:
         return installed
     raise WorkerError("agent-goal is missing from PATH and the dotfiles source directory.")
+
+
+def goal_command(worktree: Path, *args: str) -> None:
+    # The coordinator's own Claude session must not become the worker goal's owner.
+    env = {key: value for key, value in os.environ.items() if key != "CLAUDE_CODE_SESSION_ID"}
+    run([resolve_agent_goal(), *args], cwd=worktree, env=env)
 
 
 def validate_goal(text: str, name: str) -> str:
@@ -368,6 +428,10 @@ def prepare_task(args: argparse.Namespace, manifest: dict[str, Any]) -> dict[str
     policy_arguments(args.kind, args.permission_profile)
     if not isinstance(args.depends_on, list) or not all(isinstance(item, str) for item in args.depends_on):
         raise WorkerError("depends_on must be a list of task names.")
+    if args.max_turns and CONTINUATION[args.kind] != "hook":
+        raise WorkerError("max_turns counts Stop-hook continuations; only claude workers support it.")
+    if args.max_minutes and CONTINUATION[args.kind] == "native":
+        raise WorkerError("Codex goals own their budget; max_minutes supports claude and pi workers.")
     base = git(root, "rev-parse", "--verify", f"{args.base}^{{commit}}")
     verifier, source, copy = resolve_verifier(root, base, args.verify)
     goal = validate_goal(Path(args.goal).expanduser().resolve().read_text(), args.name)
@@ -385,6 +449,7 @@ def prepare_task(args: argparse.Namespace, manifest: dict[str, Any]) -> dict[str
         "name": args.name, "kind": args.kind, "permission_profile": args.permission_profile,
         "agent_arguments": policy_arguments(args.kind, args.permission_profile),
         "continuation": CONTINUATION[args.kind],
+        "max_turns": args.max_turns, "max_minutes": args.max_minutes,
         "repo": str(root), "repository_id": identity, "herdr_name": resource,
         "worktree": str(worktree), "branch": branch, "base_commit": base,
         "base_ref": args.base, "initial_base_commit": base,
@@ -576,7 +641,7 @@ def launch_task(path: Path, name: str, *, resume: bool = False) -> dict[str, Any
                         raise WorkerError("Partial launch branch exists without its worktree; manual recovery required.")
                 task = update_task(path, name, status="preparing", create_attempted_at=now())
                 created = result_payload(herdr_json(
-                    "worktree", "create", "--cwd", task["repo"], "--branch", task["branch"],
+                    "worktree", "create", "--cwd", str(main_checkout(Path(task["repo"]))), "--branch", task["branch"],
                     "--base", task["base_commit"], "--path", task["worktree"],
                     "--label", task["herdr_name"], "--no-focus"))
                 workspace = created.get("workspace", {})
@@ -619,8 +684,11 @@ def launch_task(path: Path, name: str, *, resume: bool = False) -> dict[str, Any
                     # before activation; never normalize an active goal.
                     source.chmod(item["mode"])
                     input_args.extend(["--verify-input", item["path"]])
-                run([resolve_agent_goal(), "start", "--verify", task["verifier"],
-                     "--continuation", task["continuation"], *input_args], cwd=worktree)
+                for option in ("max_turns", "max_minutes"):
+                    if task.get(option):
+                        input_args.extend([f"--{option.replace('_', '-')}", str(task[option])])
+                goal_command(worktree, "start", "--verify", task["verifier"],
+                             "--continuation", task["continuation"], *input_args)
             status = goal_status(task)
             if (status.get("status") != "active" or status.get("verifier") != task["verifier"]
                     or status.get("verifier_sha256") != task["verifier_sha256"]):
@@ -628,12 +696,14 @@ def launch_task(path: Path, name: str, *, resume: bool = False) -> dict[str, Any
             task = update_task(path, name, goal_activated_at=now(), goal_id=status["goal_id"], status="goal_activated")
         status = goal_status(task)
         if status["status"] in {"paused", "blocked"} and resume:
-            run([resolve_agent_goal(), "resume"], cwd=worktree)
+            goal_command(worktree, "resume")
         elif status["status"] != "active":
             raise WorkerError(f"Cannot launch goal in state {status['status']}.")
         if agent is None:
             if task.get("prompt_attempted_at") and not resume:
                 raise WorkerError("Prior prompt may have run; use resume explicitly after inspection.")
+            if task["continuation"] == "hook":
+                goal_command(worktree, "claim", "--release")  # The new process is a new session.
             task = update_task(path, name, start_attempted_at=now(), agent_identity=None)
             run(["herdr", "agent", "start", task["herdr_name"], "--kind", task["kind"],
                  "--pane", task["root_pane_id"], "--", *task["agent_arguments"]])
@@ -700,7 +770,8 @@ def command_discover(args: argparse.Namespace) -> int:
 
 def validate_plan_task(entry: Any) -> None:
     strings = {"name", "repo", "goal", "base", "kind", "permission_profile", "verify"}
-    allowed = strings | {"depends_on", "verify_input", "worktree_root"}
+    budgets = {"max_turns", "max_minutes"}
+    allowed = strings | budgets | {"depends_on", "verify_input", "worktree_root"}
     if not isinstance(entry, dict):
         raise WorkerError("Every plan task must be an object.")
     unknown = set(entry) - allowed
@@ -715,6 +786,9 @@ def validate_plan_task(entry: Any) -> None:
         value = entry.get(key, [])
         if not isinstance(value, list) or not all(isinstance(item, str) and item.strip() for item in value):
             raise WorkerError(f"Plan task {key} must be a list of nonempty strings.")
+    for key in budgets & set(entry):
+        if type(entry[key]) is not int or entry[key] < 1:
+            raise WorkerError(f"Plan task {key} must be a positive integer.")
     if entry.get("permission_profile", "full-access") not in {"full-access", "workspace-write", "read-only"}:
         raise WorkerError("Unknown permission_profile; choose full-access, workspace-write, or read-only.")
     if "worktree_root" in entry and entry["worktree_root"] is not None:
@@ -736,7 +810,8 @@ def command_plan(args: argparse.Namespace) -> int:
         manifest = read_manifest(path, repo=repo_root(entries[0].get("repo", ".")))
         for entry in entries:
             options = dict(repo=".", base="HEAD", kind="codex", permission_profile="full-access",
-                           verify="scripts/verify", verify_input=[], depends_on=[], worktree_root=None)
+                           verify="scripts/verify", verify_input=[], depends_on=[], worktree_root=None,
+                           max_turns=None, max_minutes=None)
             options.update(entry)
             options["run_id"] = args.run_id
             task = prepare_task(argparse.Namespace(**options), manifest)
@@ -806,17 +881,20 @@ def command_status(args: argparse.Namespace) -> int:
             continue
         manifest = read_manifest(path)
         for task in manifest["tasks"].values():
+            lifecycle = goal_status(task)
             records.append(
                 {
                     "run_id": manifest["run_id"],
                     "name": task["name"],
-                    "goal": task_state(task),
+                    "goal": task_state(task, lifecycle),
                     "branch": task["branch"],
                     "worktree": task["worktree"],
                     "workspace_id": task.get("workspace_id"),
                     "dependencies": task.get("dependencies", []),
                     "integrated": task.get("status") == "integrated",
                     "queue_error": task.get("queue_error"),
+                    "budget_exhausted": lifecycle.get("budget_exhausted"),
+                    "stale": lifecycle["status"] == "stale",
                 }
             )
     print(json.dumps(records, indent=2, sort_keys=True))
@@ -851,7 +929,84 @@ def command_inspect(args: argparse.Namespace) -> int:
     return 0
 
 
-def collect_patch(task: dict[str, Any], state_path: Path) -> tuple[str, list[str]]:
+def settled(task: dict[str, Any]) -> tuple[str, str] | None:
+    """Return (outcome, detail) once a launched worker needs the coordinator."""
+    if task.get("status") == "launch_failed":
+        return "attention", f"launch failed: {task.get('error')}"
+    lifecycle = goal_status(task)
+    state = task_state(task, lifecycle)
+    if state == "verified_complete":
+        return "ready", "verifier passed; collect the patch"
+    try:
+        agent = live_agent(task)
+    except WorkerError as error:
+        return "attention", str(error)
+    agent_state = agent.get("agent_status") if agent else None
+    if agent_state == "working":
+        return None  # A budget can run out while the final turn is still running.
+    if state != "active":
+        return "attention", str(lifecycle.get("budget_exhausted") or lifecycle.get("error") or f"goal is {state}")
+    if agent is None:
+        return "attention", "agent session is gone but the goal is still active"
+    return "attention", f"agent is {agent_state} but the goal is still active"
+
+
+def wait_for_agents(tasks: list[dict[str, Any]], seconds: float) -> None:
+    """Block until one agent leaves the working state, or the time is up."""
+    waits = [subprocess.Popen(["herdr", "agent", "wait", task["herdr_name"], "--timeout", str(max(1, int(seconds * 1000)))],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for task in tasks]
+    deadline = time.monotonic() + seconds
+    try:
+        while time.monotonic() < deadline and all(process.poll() is None for process in waits):
+            time.sleep(0.1)
+    finally:
+        for process in waits:
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+
+
+def command_wait(args: argparse.Namespace) -> int:
+    require_herdr_context()
+    path = manifest_path(args.run_id)
+    known = read_manifest(path)["tasks"]
+    unknown = set(args.names) - set(known)
+    if unknown:
+        raise WorkerError(f"Worker task not found: {', '.join(sorted(unknown))}")
+    names = args.names or [name for name, task in known.items()
+                           if task.get("status") not in {"queued", "collected", "integrated"} and not task.get("cleaned_at")]
+    if not names:
+        raise WorkerError("This run has no launched, uncollected workers to wait for.")
+    deadline = time.monotonic() + args.timeout if args.timeout else None
+    suspected: dict[str, tuple[str, str]] = {}
+    while True:
+        tasks = read_manifest(path)["tasks"]
+        observed = {name: outcome for name in names if (outcome := settled(tasks[name]))}
+        # An agent is briefly idle between a stop and its next continuation, so
+        # anything but a verified result must be seen twice.
+        results = {name: outcome for name, outcome in observed.items()
+                   if outcome[0] == "ready" or suspected.get(name) == outcome}
+        waiting = [name for name in names if name not in results]
+        timed_out = deadline is not None and time.monotonic() >= deadline
+        if not waiting or timed_out or (results and not args.all):
+            break
+        unconfirmed = any(name in observed for name in waiting)
+        suspected = observed
+        remaining = deadline - time.monotonic() if deadline is not None else 30
+        if unconfirmed:
+            time.sleep(min(3, max(0, remaining)))
+        else:
+            # Wake periodically: a goal can complete while its agent keeps working.
+            wait_for_agents([tasks[name] for name in waiting], min(30, max(0.1, remaining)))
+    print(json.dumps({
+        "run_id": args.run_id, "timed_out": timed_out and not results, "waiting": waiting,
+        "settled": [{"name": name, "outcome": outcome, "detail": detail}
+                    for name, (outcome, detail) in results.items()],
+    }, indent=2))
+    return 1 if timed_out and not results else 0
+
+
+def collect_patch(task: dict[str, Any], state_path: Path) -> tuple[bytes, list[str]]:
     worktree = Path(task["worktree"])
     current_state = task_state(task)
     if current_state == "verifier_changed":
@@ -862,7 +1017,7 @@ def collect_patch(task: dict[str, Any], state_path: Path) -> tuple[str, list[str
         raise WorkerError("Worker worktree is missing.")
     validate_worktree(task)
     verifier = worktree / task["verifier"]
-    run([str(verifier)], cwd=worktree)
+    run_verifier(verifier, worktree)
     if task_state(task) != "verified_complete":
         raise WorkerError("Goal validation changed during collection.")
     with tempfile.TemporaryDirectory(prefix="agent-worker-index-") as temporary_dir:
@@ -871,16 +1026,13 @@ def collect_patch(task: dict[str, Any], state_path: Path) -> tuple[str, list[str
         env["GIT_INDEX_FILE"] = str(index_path)
         run(["git", "-C", str(worktree), "read-tree", task["base_commit"]], env=env)
         run(["git", "-C", str(worktree), "add", "--all", "--"], env=env)
-        patch = run(
-            ["git", "-C", str(worktree), "diff", "--cached", "--binary", task["base_commit"]],
-            env=env,
-        ).stdout
+        patch = diff_bytes(worktree, task["base_commit"], env)
         paths = run(
             ["git", "-C", str(worktree), "diff", "--cached", "--name-status", task["base_commit"]],
             env=env,
         ).stdout.splitlines()
     state_path.parent.mkdir(parents=True, exist_ok=True)
-    state_path.write_text(patch, encoding="utf-8")
+    state_path.write_bytes(patch)
     return patch, paths
 
 
@@ -894,7 +1046,7 @@ def command_collect(args: argparse.Namespace) -> int:
         patch_path = path.parent / manifest["run_id"] / f"{args.name}.patch"
         patch, changed = collect_patch(task, patch_path)
         task["patch_path"] = str(patch_path)
-        task["patch_sha256"] = hashlib.sha256(patch.encode()).hexdigest()
+        task["patch_sha256"] = hashlib.sha256(patch).hexdigest()
         task["changed_paths"] = changed
         task["collected_at"] = now()
         task["status"] = "collected"
@@ -943,7 +1095,6 @@ def integrate_locked(args: argparse.Namespace, path: Path) -> int:
     patch_bytes = patch_path.read_bytes()
     if hashlib.sha256(patch_bytes).hexdigest() != task.get("patch_sha256"):
         raise WorkerError("Collected patch digest mismatch; integration refused.")
-    patch = patch_bytes.decode("utf-8")
     superseded_by = None
     if args.superseded_by:
         # The coordinator attests that an amended form of the patch landed. Bound the
@@ -956,7 +1107,7 @@ def integrate_locked(args: argparse.Namespace, path: Path) -> int:
         missing = sorted({name for line in task["changed_paths"] for name in line.split("\t")[1:]} - touched)
         if missing:
             raise WorkerError(f"--superseded-by does not change these collected paths: {', '.join(missing)}")
-    elif patch:
+    elif patch_bytes:
         with tempfile.TemporaryDirectory(prefix="agent-worker-integrated-") as temporary_dir:
             snapshot = Path(temporary_dir) / "patch"
             snapshot.write_bytes(patch_bytes)
@@ -982,7 +1133,7 @@ def integrate_locked(args: argparse.Namespace, path: Path) -> int:
         raise WorkerError("The integration verifier must be inside the integration checkout.") from error
     if not verify_path.is_file() or not os.access(verify_path, os.X_OK):
         raise WorkerError(f"Integration verifier is missing or not executable: {verify_relative}")
-    run([str(verify_path)], cwd=root)
+    run_verifier(verify_path, root)
     if git_status(root) or git(root, "rev-parse", "HEAD") != integration_commit:
         raise WorkerError("Integration verification changed checkout state; integration was not recorded.")
     verify_digest = hashlib.sha256(verify_path.read_bytes()).hexdigest()
@@ -1069,7 +1220,7 @@ def command_cleanup(args: argparse.Namespace) -> int:
                     raise WorkerError("Integrated cleanup requires verified completion.")
                 with tempfile.TemporaryDirectory(prefix="agent-worker-cleanup-") as temporary:
                     patch, _ = collect_patch(task, Path(temporary) / "current.patch")
-                if hashlib.sha256(patch.encode()).hexdigest() != task.get("patch_sha256"):
+                if hashlib.sha256(patch).hexdigest() != task.get("patch_sha256"):
                     raise WorkerError("Current worker patch differs from the exact integrated patch.")
                 if hashlib.sha256(Path(task["patch_path"]).read_bytes()).hexdigest() != task["patch_sha256"]:
                     raise WorkerError("Collected patch digest mismatch.")
@@ -1123,6 +1274,43 @@ def command_cleanup(args: argparse.Namespace) -> int:
     return 0
 
 
+def command_prune(args: argparse.Namespace) -> int:
+    """Delete recovery archives only of cleaned workers, keeping patches and manifests."""
+    cutoff = datetime.now(UTC) - timedelta(days=args.older_than)
+    manifests = [manifest_path(args.run_id)] if args.run_id else sorted(state_root().glob("*.json"))
+    records = []
+    for path in manifests:
+        with lock(path.with_suffix(".lock")):
+            manifest = read_manifest(path)
+            archives = (path.parent / path.stem / "archives").resolve()
+            for task in manifest["tasks"].values():
+                proof = task.get("cleanup_proof")
+                if (not proof or not task.get("cleaned_at") or task.get("archive_pruned_at")
+                        or datetime.fromisoformat(task["cleaned_at"]) > cutoff):
+                    continue
+                archive = Path(proof["archive"])
+                if archive.is_symlink() or archive.resolve().parent != archives:
+                    raise WorkerError(f"Recorded archive is outside its run directory: {archive}")
+                if not archive.is_file():
+                    continue
+                records.append({"run_id": path.stem, "name": task["name"], "archive": str(archive),
+                                "cleaned_at": task["cleaned_at"], "bytes": archive.stat().st_size})
+                if args.delete:
+                    archive.unlink()
+                    task["archive_pruned_at"] = now()
+                    write_manifest(path, manifest)
+    print(json.dumps({"deleted": args.delete, "older_than_days": args.older_than,
+                      "total_bytes": sum(item["bytes"] for item in records), "archives": records}, indent=2))
+    return 0
+
+
+def positive(value: str) -> int:
+    number = int(value)
+    if number < 1:
+        raise ValueError
+    return number
+
+
 def parser() -> argparse.ArgumentParser:
     command = argparse.ArgumentParser(prog="agent-worker", description=__doc__)
     sub = command.add_subparsers(dest="command", required=True)
@@ -1140,6 +1328,8 @@ def parser() -> argparse.ArgumentParser:
     spawn.add_argument("--verify-input", action="append", default=[], help="pin an additional tracked verifier input from the selected base")
     spawn.add_argument("--worktree-root")
     spawn.add_argument("--permission-profile", choices=["full-access", "workspace-write", "read-only"], default="full-access")
+    spawn.add_argument("--max-turns", type=positive, metavar="N", help="Stop-hook continuations before pausing (claude)")
+    spawn.add_argument("--max-minutes", type=positive, metavar="N", help="stop continuing after this much time (claude and pi)")
     spawn.set_defaults(handler=command_spawn)
 
     for verb in ("retry", "resume"):
@@ -1168,6 +1358,13 @@ def parser() -> argparse.ArgumentParser:
     inspect.add_argument("--run-id")
     inspect.set_defaults(handler=command_inspect)
 
+    wait = sub.add_parser("wait", help="block until a worker is verified or needs attention")
+    wait.add_argument("names", nargs="*", metavar="name", help="defaults to every launched, uncollected worker")
+    wait.add_argument("--run-id", required=True)
+    wait.add_argument("--all", action="store_true", help="wait for every worker instead of the first")
+    wait.add_argument("--timeout", type=positive, metavar="SECONDS", help="exit 1 if nothing settles in time")
+    wait.set_defaults(handler=command_wait)
+
     collect = sub.add_parser("collect", help="save the verified worktree patch")
     collect.add_argument("name")
     collect.add_argument("--run-id")
@@ -1188,11 +1385,19 @@ def parser() -> argparse.ArgumentParser:
     cleanup.add_argument("--run-id")
     cleanup.add_argument("--abandon", action="store_true", help="allow cleanup of a pristine abandoned worker or a failed launch that created nothing")
     cleanup.set_defaults(handler=command_cleanup)
+
+    prune = sub.add_parser("prune", help="list old recovery archives of cleaned workers, or delete them")
+    prune.add_argument("--run-id")
+    prune.add_argument("--older-than", type=positive, default=30, metavar="DAYS", help="days since cleanup (default: 30)")
+    prune.add_argument("--delete", action="store_true", help="delete the listed archives")
+    prune.set_defaults(handler=command_prune)
     return command
 
 
 def main() -> int:
     args = parser().parse_args()
+    # Unwind on termination so a running verifier is stopped too.
+    signal.signal(signal.SIGTERM, lambda number, _: sys.exit(128 + number))
     try:
         return args.handler(args)
     except (WorkerError, OSError, KeyError, ValueError) as error:

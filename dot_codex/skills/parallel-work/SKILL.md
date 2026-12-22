@@ -45,7 +45,9 @@ profile deliberately; do not assume parent permissions are inherited. Read the
 CLI help for supported profiles and runtimes. Herdr configuration controls the
 central root; resource names and paths include repository, run and task identity.
 
-Inspect with `agent-worker status` and `agent-worker inspect`. Herdr's terminal
+Use `agent-worker wait --run-id RUN` instead of polling; it returns when a worker
+is verified or needs attention. Inspect with `agent-worker status` and
+`agent-worker inspect`. Herdr's terminal
 status alone does not prove verification. After completion, `collect` rechecks
 the goal and saves a patch. Review/apply it in the appropriate integration
 checkout, run combined checks, and create an authorized integration commit.
@@ -61,7 +63,8 @@ a stale base or turn missing commit authority into an unapproved commit.
 Use `retry`/`resume` for recorded workers so their policy and identity are checked.
 After a timeout, inspect before retrying; never send duplicate prompts blindly.
 Use `cleanup` after integration. Preserve late changes, ignored files, goal logs
-and recovery state; do not bypass a refusal with manual force removal.
+and recovery state; do not bypass a refusal with manual force removal. Run
+`agent-worker prune --delete` only when the user asks to remove old archives.
 
 ## Deliberation
 

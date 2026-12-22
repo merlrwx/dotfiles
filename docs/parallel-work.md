@@ -75,7 +75,21 @@ agent-worker spawn --repo "$PWD" --run-id api-upgrade --name api \
   --permission-profile full-access
 agent-worker status --run-id api-upgrade
 agent-worker inspect api --run-id api-upgrade
+agent-worker wait --run-id api-upgrade
 ```
+
+`wait` blocks until a worker's verifier has passed (`ready`) or it needs the
+coordinator (`attention`: blocked, paused, failed to launch, or stopped with its goal
+still active). It returns on the first such worker; use `--all` for every worker, name
+workers to narrow it, and `--timeout SECONDS` to exit 1 if nothing settles.
+
+Limit a worker with `--max-minutes N` (Claude and Pi) or `--max-turns N` (Claude), or
+the plan keys `max_minutes` and `max_turns`. See [budgets](autonomous-goals.md#claude-code-persistence-and-budgets).
+Verifiers stop after `AGENT_VERIFY_TIMEOUT` seconds (default 3600). Herdr calls time
+out after 2 minutes, or 10 for creating and removing worktrees.
+
+`--repo` may be a linked worktree. Its `HEAD` sets the base, and the helper asks
+Herdr to create the worker from the repository's main checkout, as Herdr requires.
 
 The default verifier is executable `scripts/verify`. A coordinator-local or
 external verifier is copied to `.agent/VERIFY` in the new worktree. Keep its
@@ -202,6 +216,10 @@ a refusal. Archives, branches and run manifests remain available; the helper
 reports the archive path. This trades recoverability for retained central storage;
 review archives before deleting them separately. No automatic deletion of old
 user worktrees or branches is performed.
+
+Archives are uncompressed and can be large. `agent-worker prune` lists those of
+workers cleaned more than 30 days ago (`--older-than DAYS`, `--run-id RUN`); add
+`--delete` to remove them. Patches and manifests are kept.
 
 If Herdr reports `workspace_not_found`, the panes are already closed. Cleanup
 confirms that no other workspace or agent uses the worktree, applies the same
