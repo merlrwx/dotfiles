@@ -13,9 +13,10 @@ Use the latest released template (`new-project` resolves it). All modules below 
 | Container builds | `include_containers` | Python only; API/UI images as appropriate |
 | Local service orchestration | `include_compose` | Requires containers |
 | Isolated editor environment | `include_devcontainer` | Python only; container tooling and selected ports |
-| GitHub CI | `include_github_actions` | Generated lint/tests and optional image builds |
-| Security gates | `include_security_scanning` | Requires Actions; pip-audit, Bandit, Gitleaks and Trivy when containers are selected |
-| Release PRs | `include_release_automation` | Requires Actions and `RELEASE_TOKEN`; workspace packages can release independently |
+| GitHub CI | `include_github_actions` | Any type; Python gets lint/tests and optional image builds, `generic` runs `mise run check` |
+| Forgejo CI | `include_forgejo_actions` | Any type; runs `mise run check` on `forgejo_runner_label`; the runner needs sh, git, curl and sha256sum |
+| Security gates | `include_security_scanning` | Python only; requires GitHub Actions; pip-audit, Bandit, Gitleaks and Trivy when containers are selected |
+| Release PRs | `include_release_automation` | Python only; requires GitHub Actions and `RELEASE_TOKEN`; workspace packages can release independently |
 | GHCR delivery | `include_image_publishing` | Requires containers, Actions and explicit `image_registry_namespace`; version tags |
 | Kubernetes deployment | `include_kubernetes` | Requires containers; probes/resources and base/dev/prod overlays |
 | GitOps reconciliation | `include_flux` | Requires Kubernetes, explicit source URL and existing Flux controller/reconciliation root |

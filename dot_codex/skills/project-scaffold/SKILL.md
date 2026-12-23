@@ -17,7 +17,7 @@ Before choosing options, inspect the request and any available repository files.
 - Select `python-api` for a Python API, `python-api-with-ui` for a Python API with a separate UI, or `generic` when no Python application is required.
 - Include containers when the application needs a container image or a reproducible container-based development path.
 - Include Compose only for local multi-service development.
-- Include GitHub Actions only when the project uses GitHub.
+- Include GitHub Actions only when the project uses GitHub, and Forgejo Actions only when it uses Forgejo; set `forgejo_runner_label` to an existing runner. Both are available to every project type.
 - Include a DevContainer only when an isolated editor environment is useful.
 - Include Kubernetes only for a Kubernetes deployment; it requires container packaging. Include Flux only when that Kubernetes deployment is GitOps-managed; it also requires an explicit source repository URL and an existing Flux controller/reconciliation root. The generated bundle does not bootstrap or apply resources.
 - Use `separate_packages` only when API and UI need independent packages; the default retains the compatible single package layout.
