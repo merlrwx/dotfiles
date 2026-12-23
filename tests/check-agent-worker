@@ -213,6 +213,8 @@ else:
         "AGENT_RUNS_DIR": str(temp / "state/agent-runs"),
         "FAKE_HERDR_STATE": str(fake_state),
         "AGENT_GOAL_BIN": str(goal_cli),
+        "AGENT_MIN_MEMORY_MB": "0",
+        "AGENT_MIN_DISK_MB": "0",
     })
     worktree_root = temp / "worktrees"
 
@@ -227,6 +229,17 @@ else:
             "--worktree-root", str(worktree_root), *extra,
         ).stdout
         return json.loads(output)
+
+    # A host short of memory or disk refuses before creating anything.
+    for limit, reason in (("AGENT_MIN_MEMORY_MB", "memory"), ("AGENT_MIN_DISK_MB", "disk")):
+        environment[limit] = "999999999"
+        refused = call_worker(
+            "spawn", "--repo", str(repo), "--run-id", "low", "--name", reason,
+            "--goal", str(goals / "phase-01.md"), "--verify", "scripts/verify-a",
+            "--worktree-root", str(worktree_root), check=False)
+        assert refused.returncode != 0 and f"of {reason} is" in refused.stderr, refused.stderr
+        environment[limit] = "0"
+    assert not worktree_root.exists() and not fake_state.exists()
 
     first = spawn("phase-01", "phase-01.md", "scripts/verify-a")
     second = spawn("phase-02", "phase-02.md", "scripts/verify-b")
@@ -418,7 +431,9 @@ else:
     exclude = Path(git(repo, "rev-parse", "--git-common-dir"))
     exclude = exclude if exclude.is_absolute() else repo / exclude
     with (exclude / "info/exclude").open("a") as output:
-        output.write("\nprivate-cache/\n")
+        output.write("\nprivate-cache/\nnode_modules/\n")
+    (first_root / "web/node_modules/dep").mkdir(parents=True)
+    (first_root / "web/node_modules/dep/index.js").write_text("restored by the lockfile\n")
     for key, extra in (("extra_panes", {"pane_id": "user-pane"}), ("extra_tabs", {"tab_id": "user-tab"})):
         state = json.loads(fake_state.read_text())
         state["workspaces"][first["workspace_id"]][key] = [extra]
@@ -433,6 +448,7 @@ else:
     with tarfile.open(cleaned["archive"]) as archive:
         assert archive.extractfile("private-cache/keep.bin").read() == b"preserve ignored data"
         assert archive.extractfile("new-a.txt").read() == b"new untracked A\n"
+        assert not [name for name in archive.getnames() if "node_modules" in name]
     assert not first_root.exists()
     assert call_worker("cleanup", "phase-01", "--run-id", "three-phase").returncode == 0
     # Changed work after integration cannot be deleted.

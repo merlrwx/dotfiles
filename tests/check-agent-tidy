@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# agent-tidy lists by default and removes only idle, rebuildable files.
+set -euo pipefail
+
+repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+tidy="$repo_root/dot_local/bin/executable_agent-tidy"
+root="$(mktemp -d)"
+holder=""
+trap '[[ -z $holder ]] || kill "$holder"; rm -rf -- "$root"' EXIT
+fail() { printf 'FAIL: %s\n' "$1" >&2; exit 1; }
+
+# No mise or docker here, so the test never touches the real ones.
+mkdir -p "$root/bin" "$root/tmp"
+for tool in python3 git env; do ln -s "$(command -v "$tool")" "$root/bin/$tool"; done
+export HOME="$root/home" TMPDIR="$root/tmp" PATH="$root/bin:/bin-none"
+export GIT_CONFIG_GLOBAL=/dev/null
+PATH_FULL=/usr/bin:/bin
+run() { python3 "$tidy" "$@"; }
+old() { PATH=$PATH_FULL find "$@" -exec touch -h -d '30 days ago' {} +; }
+
+versions="$HOME/.local/share/claude/versions"
+PATH=$PATH_FULL mkdir -p "$versions" "$HOME/.local/bin"
+for version in 2.1.9 2.1.10 2.1.11 2.1.12; do echo x >"$versions/$version"; done
+PATH=$PATH_FULL ln -s "$versions/2.1.9" "$HOME/.local/bin/claude"
+
+worktree() {
+    local path="$HOME/.herdr/worktrees/$1"
+    PATH=$PATH_FULL mkdir -p "$path/app/node_modules/dep"
+    git init -q "$path"
+    echo node_modules/ >"$path/.gitignore"
+    echo '{}' >"$path/app/package-lock.json"
+    echo work >"$path/uncommitted.txt"
+}
+for name in repo/run/idle repo/run/recent repo/run/busy repo/run/nolock repo/run/tracked; do worktree "$name"; done
+trees="$HOME/.herdr/worktrees/repo/run"
+PATH=$PATH_FULL rm "$trees/nolock/app/package-lock.json"
+: >"$trees/tracked/.gitignore"
+old "$trees/idle" "$trees/busy" "$trees/nolock" "$trees/tracked"
+
+scratch="$TMPDIR/claude-$UID/s"
+PATH=$PATH_FULL mkdir -p "$scratch"/{idle,recent,busy}/scratchpad "$scratch/repository/scratchpad/clone"
+git init -q "$scratch/repository/scratchpad/clone"
+for name in idle recent busy; do echo x >"$scratch/$name/scratchpad/file"; done
+old "$scratch/idle" "$scratch/busy" "$scratch/repository"
+(cd "$scratch/busy/scratchpad" && exec /bin/sleep 60) &
+holder=$!
+(cd "$trees/busy" && exec /bin/sleep 60) &
+holder="$holder $!"
+trap 'kill $holder; PATH=$PATH_FULL rm -rf -- "$root"' EXIT
+PATH=$PATH_FULL sleep 0.3
+
+listed="$(run)"
+[[ -e $versions/2.1.10 && -d $trees/idle/app/node_modules && -d $scratch/idle ]] || fail 'listing removed files'
+[[ $listed == *"$scratch/repository"* ]] || fail 'scratch repository was not reported'
+
+run --apply >/dev/null
+[[ ! -e $versions/2.1.10 ]] || fail 'old Claude version kept'
+for version in 2.1.9 2.1.11 2.1.12; do [[ -e $versions/$version ]] || fail "removed selected or new $version"; done
+[[ ! -e $trees/idle/app/node_modules ]] || fail 'idle node_modules kept'
+[[ -f $trees/idle/uncommitted.txt ]] || fail 'uncommitted work removed'
+for name in recent busy nolock tracked; do
+    [[ -d $trees/$name/app/node_modules ]] || fail "$name node_modules removed"
+done
+[[ ! -e $scratch/idle ]] || fail 'idle scratch kept'
+for name in recent busy repository; do [[ -d $scratch/$name ]] || fail "$name scratch removed"; done
+
+printf 'agent-tidy checks passed.\n'

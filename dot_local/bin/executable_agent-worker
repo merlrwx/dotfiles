@@ -19,6 +19,7 @@ import time
 import tomllib
 import tarfile
 import stat
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterator
@@ -40,6 +41,9 @@ REQUIRED_GOAL_HEADINGS = (
 HERDR_TIMEOUT = 120
 HERDR_WORKTREE_TIMEOUT = 600
 DEFAULT_VERIFY_TIMEOUT = 3600
+# A new worker needs room for its agent plus a build; see require_resources.
+DEFAULT_MIN_MEMORY_MB = 1536
+DEFAULT_MIN_DISK_MB = 5120
 
 
 class WorkerError(RuntimeError):
@@ -109,6 +113,29 @@ def run_verifier(verifier: Path, root: Path) -> None:
             process.wait()
     if process.returncode:
         raise WorkerError(f"{verifier} failed: {errors.strip() or output.strip() or f'exit code {process.returncode}'}")
+
+
+def minimum_mb(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, default))
+    except ValueError as error:
+        raise WorkerError(f"{name} must be a whole number of MiB (0 disables it).") from error
+
+
+def require_resources(worktree: Path) -> None:
+    """Refuse to start another agent on a host that is nearly out of memory or disk."""
+    memory = minimum_mb("AGENT_MIN_MEMORY_MB", DEFAULT_MIN_MEMORY_MB)
+    with contextlib.suppress(FileNotFoundError):  # Only Linux has /proc/meminfo.
+        available = re.search(r"^MemAvailable:\s+(\d+) kB$", Path("/proc/meminfo").read_text(), re.MULTILINE)
+        if available and int(available[1]) // 1024 < memory:
+            raise WorkerError(f"Only {int(available[1]) // 1024} MiB of memory is available; a new worker needs "
+                              f"{memory}. Close idle sessions, or set AGENT_MIN_MEMORY_MB.")
+    disk = minimum_mb("AGENT_MIN_DISK_MB", DEFAULT_MIN_DISK_MB)
+    existing = next(path for path in (worktree, *worktree.parents) if path.exists())
+    free = shutil.disk_usage(existing).free // 2**20
+    if free < disk:
+        raise WorkerError(f"Only {free} MiB of disk is free at {existing}; a new worker needs {disk}. "
+                          "Run agent-tidy, or set AGENT_MIN_DISK_MB.")
 
 
 def require_herdr_context() -> None:
@@ -612,6 +639,8 @@ def launch_task(path: Path, name: str, *, resume: bool = False) -> dict[str, Any
                    and task_state(item) not in {"verified_complete", "cleaned"})
     if occupied >= 3:
         raise WorkerError("This run already has three active autonomous workers.")
+    if not task.get("workspace_id") or live_agent(task) is None:
+        require_resources(Path(task["worktree"]))
     if not task.get("launch_base_resolved_at"):
         task = update_task(path, name, base_commit=base, launch_base_resolved_at=now())
     try:
@@ -880,8 +909,11 @@ def command_status(args: argparse.Namespace) -> int:
         if not path.exists():
             continue
         manifest = read_manifest(path)
-        for task in manifest["tasks"].values():
-            lifecycle = goal_status(task)
+        tasks = list(manifest["tasks"].values())
+        # Each existing worktree costs an agent-goal process, so check them together.
+        with ThreadPoolExecutor() as pool:
+            lifecycles = list(pool.map(goal_status, tasks))
+        for task, lifecycle in zip(tasks, lifecycles):
             records.append(
                 {
                     "run_id": manifest["run_id"],
@@ -1160,12 +1192,27 @@ def integrate_locked(args: argparse.Namespace, path: Path) -> int:
     return 0
 
 
-def tree_fingerprint(root: Path) -> str:
+def installed_dependencies(root: Path) -> set[Path]:
+    """Ignored node_modules directories: a lockfile restores them, so they are not archived."""
+    ignored = run(["git", "-C", str(root), "ls-files", "-z", "--others", "--ignored",
+                   "--exclude-standard", "--directory"]).stdout.split("\0")
+    return {root / name for name in ignored if name.endswith("/") and Path(name).name == "node_modules"}
+
+
+def tree_files(root: Path, excluded: set[Path]) -> Iterator[Path]:
+    for directory, directories, files in os.walk(root):
+        parent = Path(directory)
+        if parent == root:
+            directories[:] = [name for name in directories if name != ".git"]
+            files = [name for name in files if name != ".git"]
+        directories[:] = [name for name in directories if parent / name not in excluded]
+        yield from (parent / name for name in (*directories, *files))
+
+
+def tree_fingerprint(root: Path, excluded: set[Path]) -> str:
     digest = hashlib.sha256()
-    for path in sorted(root.rglob("*")):
+    for path in sorted(tree_files(root, excluded)):
         relative = path.relative_to(root)
-        if relative.parts[0] == ".git":
-            continue
         mode = path.lstat().st_mode
         digest.update(str(relative).encode() + b"\0" + str(mode).encode() + b"\0")
         if stat.S_ISLNK(mode):
@@ -1214,7 +1261,8 @@ def command_cleanup(args: argparse.Namespace) -> int:
             state = task_state(task)
             if state in {"active", "paused", "blocked", "invalid"}:
                 raise WorkerError("Refusing cleanup while the goal is active or unverified.")
-            before = tree_fingerprint(worktree)
+            excluded = installed_dependencies(worktree)
+            before = tree_fingerprint(worktree, excluded)
             if task.get("status") == "integrated":
                 if state != "verified_complete":
                     raise WorkerError("Integrated cleanup requires verified completion.")
@@ -1226,7 +1274,7 @@ def command_cleanup(args: argparse.Namespace) -> int:
                     raise WorkerError("Collected patch digest mismatch.")
             elif not args.abandon or git_status(worktree) or git(worktree, "diff", task["base_commit"], "HEAD"):
                 raise WorkerError("Only an integrated worker or pristine --abandon worker can be cleaned.")
-            # Preserve ALL data, including ignored files and lifecycle evidence, before
+            # Preserve all other data, including ignored files and lifecycle evidence, before
             # using Herdr's force removal for an exactly integrated uncommitted patch.
             archive_dir = path.parent / manifest["run_id"] / "archives"
             archive_dir.mkdir(parents=True, exist_ok=True)
@@ -1236,7 +1284,8 @@ def command_cleanup(args: argparse.Namespace) -> int:
             with tarfile.open(archive, "w", dereference=False) as output:
                 for child in sorted(worktree.iterdir()):
                     if child.name != ".git":
-                        output.add(child, arcname=child.name)
+                        output.add(child, arcname=child.name, filter=lambda member:
+                                   None if worktree / member.name in excluded else member)
             with archive.open("rb") as handle:
                 os.fsync(handle.fileno())
             archive_fd = os.open(archive_dir, os.O_RDONLY)
@@ -1244,13 +1293,13 @@ def command_cleanup(args: argparse.Namespace) -> int:
                 os.fsync(archive_fd)
             finally:
                 os.close(archive_fd)
-            if tree_fingerprint(worktree) != before:
+            if tree_fingerprint(worktree, excluded) != before:
                 raise WorkerError("Worker files changed during cleanup archive; refusing removal.")
             proof = {"archive": str(archive), "archive_sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
                      "tree_sha256": before, "patch_sha256": task.get("patch_sha256"), "created_at": now()}
             task["cleanup_proof"] = proof
             write_manifest(path, manifest)
-            if tree_fingerprint(worktree) != before:
+            if tree_fingerprint(worktree, excluded) != before:
                 raise WorkerError("Worker files changed before removal; refusing cleanup.")
             if gone:
                 require_no_session(task)

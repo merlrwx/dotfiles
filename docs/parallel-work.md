@@ -217,9 +217,11 @@ reports the archive path. This trades recoverability for retained central storag
 review archives before deleting them separately. No automatic deletion of old
 user worktrees or branches is performed.
 
-Archives are uncompressed and can be large. `agent-worker prune` lists those of
-workers cleaned more than 30 days ago (`--older-than DAYS`, `--run-id RUN`); add
-`--delete` to remove them. Patches and manifests are kept.
+Ignored `node_modules` directories are left out of the archive because the lockfile
+restores them. Other ignored files are kept. Archives are uncompressed.
+`agent-worker prune` lists those of workers cleaned more than 30 days ago
+(`--older-than DAYS`, `--run-id RUN`); add `--delete` to remove them. Patches and
+manifests are kept.
 
 If Herdr reports `workspace_not_found`, the panes are already closed. Cleanup
 confirms that no other workspace or agent uses the worktree, applies the same
@@ -229,6 +231,20 @@ no worktree, branch or session can be retired with `--abandon`.
 Partial cleanup recovery requires durable pre-removal proof. A missing worktree
 without that proof is not assumed safe, and saved server-local workspace IDs
 must not be reused blindly after a server change.
+
+## Host capacity
+
+`agent-worker` refuses to start a worker with less than 1536 MiB of memory available or
+5120 MiB of disk free. Change the limits with `AGENT_MIN_MEMORY_MB` and
+`AGENT_MIN_DISK_MB`; 0 disables one. A refused queued task stays queued.
+
+`agent-tidy` lists rebuildable leftovers and `agent-tidy --apply` removes them. A systemd
+user timer applies it weekly. It covers old Claude and Codex releases, unused Mise
+versions, dangling images, week-old build cache, `node_modules` in worktrees idle for 7
+days, and Claude scratch idle for 14 days. It keeps anything in use, scratch holding a Git
+repository, and Docker volumes. Stopped containers are only listed, because a DevPod
+worker's worktree lives inside its container. Reinstall dependencies (`npm ci`) before
+collecting or cleaning up a worker whose `node_modules` was removed.
 
 ## Installation and runtime differences
 

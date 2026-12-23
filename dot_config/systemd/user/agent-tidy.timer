@@ -1,0 +1,10 @@
+[Unit]
+Description=Weekly agent-tidy
+
+[Timer]
+OnCalendar=Sun 05:00
+Persistent=true
+RandomizedDelaySec=30m
+
+[Install]
+WantedBy=timers.target

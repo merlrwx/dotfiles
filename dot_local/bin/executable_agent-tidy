@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""Reclaim space that agent work leaves behind and that can be rebuilt.
+
+Lists what it would remove; --apply removes it. Anything a process is using, any
+scratch directory holding a Git repository, and all containers and volumes are kept.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Iterator
+
+LOCKFILES = ("package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock")
+DAY = 86400
+
+
+def output(*argv: str) -> str:
+    result = subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=120)
+    return result.stdout if result.returncode == 0 else ""
+
+
+def paths_in_use() -> set[str]:
+    """Paths held by this user's processes or mounted into running containers."""
+    used = set()
+    for process in Path("/proc").glob("[0-9]*"):
+        for link in (process / "cwd", process / "exe", *listing(process / "fd")):
+            try:
+                used.add(os.readlink(link))
+            except OSError:
+                continue
+    if shutil.which("docker") and (running := output("docker", "ps", "-q").split()):
+        used.update(output("docker", "inspect", "--format",
+                           "{{range .Mounts}}{{println .Source}}{{end}}", *running).split("\n"))
+    return used - {""}
+
+
+def listing(directory: Path) -> list[Path]:
+    try:
+        return sorted(directory.iterdir())
+    except OSError:
+        return []
+
+
+def busy(path: Path, used: set[str]) -> bool:
+    prefix = f"{path}/"
+    return any(item == str(path) or item.startswith(prefix) for item in used)
+
+
+def walk(root: Path) -> Iterator[tuple[Path, os.stat_result]]:
+    yield root, root.lstat()
+    for directory, directories, files in os.walk(root):
+        for name in (*directories, *files):
+            path = Path(directory, name)
+            try:
+                yield path, path.lstat()
+            except FileNotFoundError:
+                continue
+
+
+def version_key(path: Path) -> list[int]:
+    return [int(part) for part in re.findall(r"\d+", path.name)[:3]]
+
+
+def old_versions(home: Path, used: set[str]) -> Iterator[Path]:
+    """Agent releases other than the newest two, the selected one and any still running."""
+    claude = home / ".local/share/claude/versions"
+    groups = [(claude, home / ".local/bin/claude")]
+    groups += [(item / "releases", item / "current") for item in listing(home / ".codex/packages")]
+    for directory, selected in groups:
+        releases = sorted((item for item in listing(directory) if re.match(r"\d+\.\d+\.\d+", item.name)),
+                          key=version_key)
+        for release in releases[:-2]:
+            if not selected.resolve().is_relative_to(release.resolve()) and not busy(release, used):
+                yield release
+
+
+def checkouts(root: Path, depth: int = 5) -> Iterator[Path]:
+    for item in listing(root):
+        if item.is_symlink() or not item.is_dir():
+            continue
+        if (item / ".git").exists():
+            yield item
+        elif depth > 1:
+            yield from checkouts(item, depth - 1)
+
+
+def idle_dependencies(root: Path, used: set[str], cutoff: float) -> Iterator[Path]:
+    """Ignored, lockfile-backed node_modules in worktrees nobody has touched lately."""
+    for checkout in checkouts(root):
+        if busy(checkout, used):
+            continue
+        git_dir = output("git", "-C", str(checkout), "rev-parse", "--absolute-git-dir").strip()
+        if not git_dir:
+            continue
+        touched = [checkout, checkout / ".agent", Path(git_dir, "index"), Path(git_dir, "logs/HEAD")]
+        for found in (checkout / "node_modules", *checkout.glob("*/node_modules")):
+            package = found.parent
+            if found.is_symlink() or not found.is_dir() or not any((package / name).is_file() for name in LOCKFILES):
+                continue
+            times = [path.stat().st_mtime for path in (*touched, package, found) if path.exists()]
+            ignored = subprocess.run(["git", "-C", str(checkout), "check-ignore", "-q", str(found)])
+            if max(times) < cutoff and ignored.returncode == 0:
+                yield found
+
+
+def idle_scratch(root: Path, used: set[str], cutoff: float) -> Iterator[tuple[Path, bool]]:
+    """Claude session scratch untouched since cutoff, and whether it holds a Git repository."""
+    for session in listing(root):
+        if session.is_symlink() or not session.is_dir() or busy(session, used):
+            continue
+        entries = list(walk(session))
+        if max(status.st_mtime for _, status in entries) < cutoff:
+            yield session, any(path.name == ".git" or path.name.endswith(".git") for path, _ in entries)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="agent-tidy", description=__doc__)
+    parser.add_argument("--apply", action="store_true", help="remove the listed items")
+    parser.add_argument("--worktree-days", type=int, default=7, metavar="N", help="idle days before node_modules goes")
+    parser.add_argument("--scratch-days", type=int, default=14, metavar="N", help="idle days before scratch goes")
+    parser.add_argument("--worktree-root", type=Path, default=Path.home() / ".herdr/worktrees")
+    args = parser.parse_args()
+    now, used, failed, total = time.time(), paths_in_use(), False, 0
+
+    scratch, kept = [], []
+    root = Path(tempfile.gettempdir()) / f"claude-{os.getuid()}" / "s"
+    for path, repository in idle_scratch(root, used, now - args.scratch_days * DAY):
+        (kept if repository else scratch).append(path)
+    for path in (*old_versions(Path.home(), used), *scratch,
+                 *idle_dependencies(args.worktree_root.resolve(), used, now - args.worktree_days * DAY)):
+        size = sum(status.st_blocks * 512 for _, status in walk(path))
+        try:
+            if args.apply:
+                shutil.rmtree(path) if path.is_dir() else path.unlink()
+        except OSError as error:
+            print(f"failed  {path}: {error}", file=sys.stderr)
+            failed = True
+            continue
+        total += size
+        print(f"{'removed' if args.apply else 'would remove'}  {size // 2**20} MiB  {path}")
+    print(f"{'Removed' if args.apply else 'Would remove'} {total // 2**20} MiB of files.")
+    for path in kept:
+        print(f"kept, contains a Git repository: {path}")
+
+    commands = []
+    if shutil.which("mise"):
+        commands.append(["mise", "prune", "--yes"])
+    if shutil.which("docker") and output("docker", "info", "--format", "{{.ID}}"):
+        commands += [["docker", "image", "prune", "--force"],
+                     ["docker", "builder", "prune", "--force", "--filter", "until=168h"]]
+        for line in output("docker", "ps", "-a", "--filter", "status=exited", "--size",
+                           "--format", "{{.Names}}  {{.Size}}  {{.Status}}").splitlines():
+            print(f"stopped container, review and remove by hand: {line}")
+    for command in commands:
+        if not args.apply:
+            print(f"would run: {' '.join(command)}")
+        elif subprocess.run(command, stdout=subprocess.DEVNULL).returncode:
+            print(f"failed  {' '.join(command)}", file=sys.stderr)
+            failed = True
+    return int(failed)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

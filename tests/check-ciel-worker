@@ -327,7 +327,8 @@ print(json.dumps({'result': result}))
         gh.chmod(0o755)
         log = self.root / 'tool-log'
         env = {**os.environ, 'PATH': str(binary) + ':/usr/bin:/bin',
-               'HERDR_ENV': '0', 'CIEL_TEST_LOG': str(log)}
+               'HERDR_ENV': '0', 'CIEL_TEST_LOG': str(log),
+               'AGENT_MIN_MEMORY_MB': '0', 'AGENT_MIN_DISK_MB': '0'}
 
         def cli(request, command='transport', task=None, expected=0):
             argv = [str(SOURCE), '--config', str(self.config), command]

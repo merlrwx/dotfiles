@@ -173,6 +173,21 @@ devpod context set-options \
   -o DOTFILES_SCRIPT=install
 ```
 
+Each container otherwise gets its own copy of the Mise tools (about 3 GB). To share one
+copy between workspaces, mount these volumes in the project's `devcontainer.json`,
+replacing `/root` with the remote user's home. Mise keeps its locks in the cache
+directory, so mount both:
+
+```json
+"mounts": [
+  "source=dotfiles-mise,target=/root/.local/share/mise,type=volume",
+  "source=dotfiles-mise-cache,target=/root/.cache/mise,type=volume"
+]
+```
+
+Only share them between containers that trust each other and use the same remote
+user: any of them can change the tools the others run.
+
 The workspace installer installs the same pinned global Mise tools as the host,
 then adds Codex, Claude Code, and Pi, the shared Neovim config, a small Bash overlay, Gruvbox
 Material Starship settings, Git defaults, shared agent instructions, and a
