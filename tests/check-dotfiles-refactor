@@ -7,6 +7,7 @@ repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 python3 - "$repo_root" <<'PY'
 from pathlib import Path
 import json
+import re
 import subprocess
 import tomllib
 import sys
@@ -42,9 +43,9 @@ for name, requested in config["tools"].items():
 external = tomllib.loads((root / ".chezmoiexternals/neovim.toml").read_text())
 starter = external[".config/nvim"]
 assert starter["type"] == "archive"
-assert starter["url"] == "https://github.com/LazyVim/starter/archive/refs/heads/main.tar.gz"
+assert re.fullmatch(r"https://github\.com/LazyVim/starter/archive/[0-9a-f]{40}\.tar\.gz", starter["url"])
+assert len(starter["checksum"]["sha256"]) == 64
 assert starter["stripComponents"] == 1
-assert starter["refreshPeriod"] == "168h"
 assert set(starter["exclude"]) == {"**/init.lua", "**/options.lua", "**/keymaps.lua"}
 
 nvim = root / "dot_config/nvim"

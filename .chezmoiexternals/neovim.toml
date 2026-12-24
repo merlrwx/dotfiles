@@ -1,6 +1,8 @@
 [".config/nvim"]
 type = "archive"
-url = "https://github.com/LazyVim/starter/archive/refs/heads/main.tar.gz"
+url = "https://github.com/LazyVim/starter/archive/803bc181d7c0d6d5eeba9274d9be49b287294d99.tar.gz"
 stripComponents = 1
-refreshPeriod = "168h"
 exclude = ["**/init.lua", "**/options.lua", "**/keymaps.lua"]
+
+[".config/nvim".checksum]
+sha256 = "b580d0bdb1654342dcf9f24fa1d4584bb91046a06dc1b6c866cbd06719b9dc7a"

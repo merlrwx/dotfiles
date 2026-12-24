@@ -70,7 +70,8 @@ if [[ -x "$mise_bin" ]]; then
     IFS=' ' read -r mise_version _ < <("$mise_bin" --version 2>/dev/null || true)
 fi
 if ! version_at_least "$mise_version" "$minimum_mise_version"; then
-    curl -fsSL https://mise.run | MISE_INSTALL_PATH="$mise_bin" sh
+    mise_version="$(sed -n 's/.*$version := "\([0-9.]*\)".*/\1/p' "$dotfiles_root/.chezmoiexternals/mise.toml")"
+    curl -fsSL https://mise.run | MISE_VERSION="v$mise_version" MISE_INSTALL_PATH="$mise_bin" sh
 fi
 
 if [[ -x "$mise_bin" ]]; then

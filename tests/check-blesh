@@ -13,8 +13,8 @@ fail() {
     exit 1
 }
 
-grep -Fq 'https://github.com/akinomyoga/ble.sh/releases/download/nightly/ble-nightly.tar.xz' "$external" || fail 'nightly archive URL missing'
-grep -Fq 'refreshPeriod = "168h"' "$external" || fail 'weekly external refresh missing'
+grep -Eq 'ble\.sh/releases/download/nightly/ble-nightly-[0-9]{8}\+[0-9a-f]+\.tar\.xz' "$external" || fail 'dated nightly archive URL missing'
+grep -Eq '^sha256 = "[0-9a-f]{64}"$' "$external" || fail 'archive checksum missing'
 grep -Fq 'stripComponents = 1' "$external" || fail 'archive root is not stripped'
 
 guard_line="$(grep -nF '[[ $- != *i* ]] && return' "$bashrc" | cut -d: -f1)"
