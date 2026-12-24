@@ -51,8 +51,9 @@ detach with the usual `Ctrl-b`, then `d`.
 - `repos`, `dot` and `cdzk` open the shared repositories, these dotfiles and the
   Zettelkasten (`~/jd/20-29-code/repos/private/zettelkasten`). `dot` uses chezmoi's source
   when there is no working checkout. Set `DOTFILES` or `ZETTELKASTEN` to use other folders.
-- The first Alacritty window opens or resumes the tmux session `main`. While `main` is on
-  screen, further windows get their own session. WezTerm does not start tmux.
+- The first Alacritty or WezTerm window opens or resumes the tmux session `main`. While
+  `main` is on screen, further windows and tabs get their own session. Herdr panes do not
+  start tmux.
 - Shells without an inherited SSH agent share one agent on a fixed socket.
 - Git defaults live in `dot_config/git/config`; your identity and any overrides stay in
   `~/.gitconfig`. Diffs use `delta` when it is installed, otherwise `less`.

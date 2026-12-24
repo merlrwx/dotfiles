@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Directory shortcuts, the shared SSH agent and Alacritty's tmux sessions.
+# Directory shortcuts, the shared SSH agent and automatic tmux sessions.
 set -euo pipefail
 
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -18,9 +18,9 @@ mkdir -p "$home/.ssh" "$home/.local/share/chezmoi" "$repos/private/zettelkasten"
 chmod 700 "$home/.ssh" "$root/run"
 
 shell() { # Run a command in an interactive shell that reads the host .bashrc.
-    env -u TMUX -u DOTFILES -u ZETTELKASTEN -u SSH_AGENT_PID HOME="$home" PATH="$bin:/usr/bin:/bin" \
+    env -u TMUX -u HERDR_ENV -u TERM_PROGRAM -u DOTFILES -u ZETTELKASTEN -u SSH_AGENT_PID HOME="$home" PATH="$bin:/usr/bin:/bin" \
         XDG_RUNTIME_DIR="$root/run" TERM="${TEST_TERM:-dumb}" PS1= PROMPT_COMMAND=: \
-        SSH_AUTH_SOCK="${TEST_SOCK-/dev/null}" \
+        SSH_AUTH_SOCK="${TEST_SOCK-/dev/null}" TERM_PROGRAM="${TEST_PROGRAM-}" HERDR_ENV="${TEST_HERDR-}" \
         bash --rcfile "$repo_root/dot_bashrc" -ic "$1" 2>/dev/null
 }
 
@@ -42,10 +42,12 @@ done
 pkill -f "ssh-agent -s -a $root/"
 [[ "$(TEST_SOCK='' shell 'ssh-add -l')" == *"$fingerprint"* ]] || fail 'a stale agent socket was not replaced'
 
-# Alacritty: the first window owns "main"; a second gets its own session.
+# Alacritty and WezTerm: the first window owns "main"; a second gets its own session.
 printf '#!/bin/sh\ncase $1 in list-clients) printf %%s "$CLIENTS" ;; *) echo "tmux $*" ;; esac\n' >"$bin/tmux"
 chmod +x "$bin/tmux"
 [[ "$(CLIENTS='' TEST_TERM=alacritty shell :)" == 'tmux new-session -A -s main' ]] || fail 'the first window does not resume main'
 [[ "$(CLIENTS=/dev/pts/1 TEST_TERM=alacritty shell :)" == 'tmux new-session' ]] || fail 'a second window does not get its own session'
+[[ "$(CLIENTS='' TEST_PROGRAM=WezTerm shell :)" == 'tmux new-session -A -s main' ]] || fail 'WezTerm does not start tmux'
+[[ -z "$(CLIENTS='' TEST_PROGRAM=WezTerm TEST_HERDR=1 shell :)" ]] || fail 'a Herdr pane started tmux'
 
 printf 'Shell session checks passed.\n'
