@@ -6,7 +6,7 @@ repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 external="$repo_root/.chezmoiexternals/blesh.toml"
 bashrc="$repo_root/dot_bashrc"
 config="$repo_root/dot_config/blesh/init.sh"
-readme="$repo_root/README.md"
+guide="$repo_root/docs/shell.md"
 
 fail() {
     printf 'ble.sh check failed: %s\n' "$1" >&2
@@ -43,8 +43,7 @@ for setting in \
 done
 grep -Fq "blehook/eval-after-load keymap_vi 'bleopt keymap_vi_mode_show='" "$config" || fail 'vi-mode indicator is not hidden after the vi keymap loads'
 
-grep -Fq 'ble.sh for interactive editing' "$readme" || fail 'README ownership description missing'
-grep -Fq 'ble.sh for interactive editing and completion' "$readme" || fail 'README managed-file list missing ble.sh'
+grep -Fq 'ble.sh for interactive editing and completion' "$guide" || fail 'shell guide does not describe ble.sh'
 
 output="$(bash -c 'source "$1"' _ "$bashrc")"
 [[ -z "$output" ]] || fail 'non-interactive Bash startup printed output'

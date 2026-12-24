@@ -3,10 +3,10 @@
 set -euo pipefail
 
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-readme="$repo_root/README.md"
+guides=("$repo_root/docs/devpod.md" "$repo_root/docs/workflow-modes.md")
 
 for expected in \
-    '### Isolated Codex workers (V2)' \
+    '## Isolated Codex workers (V2)' \
     'devpod up "$repo"' \
     'project=${repo##*/}' \
     'devpod ssh "$task" --workdir "/workspaces/$project"' \
@@ -19,7 +19,7 @@ for expected in \
     'homelab MCP' \
     ':/workspaces/${localWorkspaceFolderBasename}:Z' \
     'no background scheduler'; do
-    if ! grep -Fqi -- "$expected" "$readme"; then
+    if ! grep -Fqi -- "$expected" "${guides[@]}"; then
         printf 'V2 worker documentation is missing: %s\n' "$expected" >&2
         exit 1
     fi

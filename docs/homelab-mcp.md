@@ -4,6 +4,10 @@ Homelab MCP uses Authentik OAuth. Tailscale provides remote network access;
 Codex signs in separately through your browser. Authentication was introduced
 by the September 21, 2026 homelab configuration change, not by a reboot.
 
+MCP is optional: ordinary Git and project work does not need it. Each agent has a separate
+OAuth login and stores its own credentials locally. The lightweight DevPod installer does
+not copy MCP settings or sign-ins.
+
 ## Connect from a laptop
 
 1. Connect Tailscale when away from home. The subnet router must advertise
