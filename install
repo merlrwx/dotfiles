@@ -109,9 +109,13 @@ while IFS= read -r -d '' skill_file; do
 done < <(find "$dotfiles_root/dot_codex/skills" -type f -print0)
 
 # Keep the portable goal core and Pi adapter available with the installed skills.
-for tool in agent-goal agent-worker; do
+# The shared instructions send heavy commands through agent-heavy.
+for tool in agent-goal agent-heavy agent-worker; do
     install -Dm0755 "$dotfiles_root/dot_local/bin/executable_$tool" \
         "$HOME/.local/bin/$tool"
+done
+for module in "$dotfiles_root"/dot_local/lib/agent_worker/*.py; do
+    install -Dm0644 "$module" "$HOME/.local/lib/agent_worker/${module##*/}"
 done
 install -Dm0644 "$dotfiles_root/dot_pi/agent/extensions/autonomous-goal.ts" \
     "$HOME/.pi/agent/extensions/autonomous-goal.ts"
@@ -154,7 +158,7 @@ if ! grep -Fqx -- "$source_line" "$HOME/.bashrc"; then
     } >>"$HOME/.bashrc"
 fi
 
-if ! git config --global --get-all include.path | grep -Fqx -- "$workspace_gitconfig"; then
+if ! grep -Fqx -- "$workspace_gitconfig" < <(git config --global --get-all include.path); then
     git config --global --add include.path "$workspace_gitconfig"
 fi
 

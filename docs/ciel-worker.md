@@ -149,7 +149,7 @@ Run the offline checks with:
 ```sh
 python3 tests/check-ciel-worker
 bash tests/check-agent-goal
-python3 tests/check-agent-worker
+for check in tests/check-agent-worker-*; do "$check"; done
 ```
 
 The Ciel checks use temporary Git repositories and fake tool responses; no live

@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+from agent_worker_fixture import git, goal_cli, run, worker_fixture  # noqa: E402
+
+with worker_fixture(integrated=True) as fixture:
+    temp = fixture.temp
+    repo = fixture.repo
+    base = fixture.base
+    goals = fixture.goals
+    fake_state = fixture.fake_state
+    environment = fixture.environment
+    central = fixture.central
+    verify_ok = fixture.verify_ok
+    call_worker = fixture.call_worker
+
+    # Discovery is shallow and deduplicates linked checkouts by canonical common dir.
+    linked = temp / "linked"
+    git(repo, "worktree", "add", "-q", "-b", "linked", str(linked))
+    discovered = json.loads(call_worker("discover", str(temp)).stdout)
+    assert len(discovered) == 1 and discovered[0]["repository_id"] == str(repo / ".git")
+    other = temp / "other/project"
+    other.parent.mkdir()
+    run(["git", "clone", "-q", str(repo), str(other)])
+    git(other, "config", "user.email", "worker-test@example.invalid")
+    git(other, "config", "user.name", "Agent Worker Test")
+    org_plan = temp / "plan.json"
+    org_plan.write_text(json.dumps({"tasks": [
+        {"name": "alpha", "repo": str(linked), "goal": str(goals / "phase-01.md"),
+         "verify": str(verify_ok), "permission_profile": "workspace-write"},
+        {"name": "beta", "repo": str(other), "goal": str(goals / "phase-01.md"),
+         "verify": str(verify_ok), "permission_profile": "read-only"},
+        {"name": "gamma", "repo": str(other), "goal": str(goals / "phase-01.md"),
+         "verify": str(verify_ok), "depends_on": ["alpha"]},
+        {"name": "delta", "repo": str(repo), "goal": str(goals / "phase-01.md"),
+         "verify": str(verify_ok)},
+    ]}))
+    call_worker("plan", "--run-id", "org", "--file", str(org_plan))
+    org_manifest = temp / "state/agent-runs/org.json"
+    planned = json.loads(org_manifest.read_text())
+    assert all(task["status"] == "queued" for task in planned["tasks"].values())
+    assert planned["tasks"]["alpha"]["repository_id"] == str(repo / ".git")
+    assert planned["tasks"]["alpha"]["repository_id"] != planned["tasks"]["beta"]["repository_id"]
+    assert all(Path(task["worktree"]).is_relative_to(central) for task in planned["tasks"].values())
+    launched = json.loads(call_worker("launch", "--run-id", "org").stdout)
+    assert {task["name"] for task in launched} == {"alpha", "beta"}
+    assert json.loads(call_worker("launch", "--run-id", "org").stdout) == []
+    assert call_worker("launch", "--run-id", "org", "--jobs", "4", check=False).returncode != 0
+    third_ready = json.loads(call_worker("launch", "--run-id", "org", "--jobs", "3").stdout)
+    assert [task["name"] for task in third_ready] == ["delta"]
+    agents = json.loads(fake_state.read_text())["agents"]
+    for task in launched:
+        assert len(task["herdr_name"]) <= 32
+        agent = agents[task["herdr_name"]]
+        assert agent["argv"][-7:] == ["--", "--sandbox", task["permission_profile"], "--config", 'approval_policy="never"', "--enable", "goals"]
+        assert agent["prompt"].startswith("/goal ")
+        assert json.loads((Path(task["worktree"]) / ".agent/ACTIVE").read_text())["continuation"] == "native"
+    # Cross-repository dependencies require integration, not unrelated Git ancestry.
+    alpha = planned["tasks"]["alpha"]
+    alpha_root = Path(alpha["worktree"])
+    run([str(goal_cli), "complete"], cwd=alpha_root)
+    alpha_patch = json.loads(call_worker("collect", "alpha", "--run-id", "org").stdout)
+    assert Path(alpha_patch["patch_path"]).read_bytes() == b""
+    assert json.loads(call_worker("launch", "--run-id", "org", "--jobs", "3").stdout) == []
+    Path(alpha_patch["patch_path"]).write_text("tampered empty patch")
+    assert call_worker("integrated", "alpha", "--run-id", "org", "--at", "HEAD",
+                       "--checkout", str(repo), check=False).returncode != 0
+    Path(alpha_patch["patch_path"]).write_bytes(b"")
+    call_worker("integrated", "alpha", "--run-id", "org", "--at", "HEAD", "--checkout", str(repo))
+    assert call_worker("collect", "alpha", "--run-id", "org", check=False).returncode != 0
+    git(repo, "worktree", "remove", str(linked))
+    assert not linked.exists()
+    gamma = json.loads(call_worker("launch", "--run-id", "org", "--jobs", "3").stdout)
+    assert [task["name"] for task in gamma] == ["gamma"]
+    # Same repository dependencies must be in the chosen base.
+    bad_base = call_worker("spawn", "--run-id", "org", "--repo", str(repo), "--name", "old-base",
+        "--goal", str(goals / "phase-01.md"), "--verify", str(verify_ok), "--base", base,
+        "--depends-on", "alpha", check=False)
+    assert bad_base.returncode != 0 and "does not include" in bad_base.stderr
+    unsupported = call_worker("spawn", "--run-id", "policies", "--repo", str(repo), "--name", "unsupported",
+        "--goal", str(goals / "phase-01.md"), "--verify", str(verify_ok), "--kind", "pi",
+        "--permission-profile", "read-only", check=False)
+    assert unsupported.returncode != 0 and "unsupported" in unsupported.stderr
+    claude_sandboxed = call_worker("spawn", "--run-id", "policies", "--repo", str(repo), "--name", "claude-ro",
+        "--goal", str(goals / "phase-01.md"), "--verify", str(verify_ok), "--kind", "claude",
+        "--permission-profile", "read-only", check=False)
+    assert claude_sandboxed.returncode != 0 and "unsupported" in claude_sandboxed.stderr
+    # Claude workers run Sonnet unattended and continue through the Stop hook.
+    claude = json.loads(call_worker("spawn", "--run-id", "claude", "--repo", str(repo), "--name", "claude",
+        "--goal", str(goals / "phase-01.md"), "--verify", str(verify_ok), "--kind", "claude",
+        "--permission-profile", "full-access").stdout)
+    assert claude["continuation"] == "hook"
+    claude_agent = json.loads(fake_state.read_text())["agents"][claude["herdr_name"]]
+    assert claude_agent["agent"] == "claude"
+    assert claude_agent["argv"][-3:] == ["--model", "sonnet", "--dangerously-skip-permissions"]
+    assert not claude_agent["prompt"].startswith("/goal ")
+    claude_active = json.loads((Path(claude["worktree"]) / ".agent/ACTIVE").read_text())
+    assert claude_active["continuation"] == "hook"
+    # Lost create responses reconcile exact existing workspace/path/branch.
+    environment["FAKE_HERDR_LOSE_CREATE"] = "1"
+    lost = call_worker("spawn", "--run-id", "recover", "--repo", str(repo), "--name", "lost",
+        "--goal", str(goals / "phase-01.md"), "--verify", str(verify_ok),
+        "--permission-profile", "workspace-write", check=False)
+    assert lost.returncode != 0
+    environment.pop("FAKE_HERDR_LOSE_CREATE")
+    recovered = json.loads(call_worker("retry", "lost", "--run-id", "recover").stdout)
+    state = json.loads(fake_state.read_text())
+    count = len(state["workspaces"])
+    assert call_worker("retry", "lost", "--run-id", "recover").returncode == 0
+    assert len(json.loads(fake_state.read_text())["workspaces"]) == count
+    name = recovered["herdr_name"]
+    expected_arguments = state["agents"][name]["argv"]
+    state["agents"][name]["agent_status"] = "idle"
+    fake_state.write_text(json.dumps(state))
+    refused = call_worker("resume", "lost", "--run-id", "recover", check=False)
+    assert refused.returncode != 0 and "Cannot attest effective permission" in refused.stderr
+    state["agents"][name]["agent_status"] = "working"
+    fake_state.write_text(json.dumps(state))
+    # A same-name replacement in another pane must never receive prompts.
+    state["agents"][name]["pane_id"] = "wrong-pane"
+    fake_state.write_text(json.dumps(state))
+    assert call_worker("resume", "lost", "--run-id", "recover", check=False).returncode != 0
+    state["agents"][name]["pane_id"] = recovered["root_pane_id"]
+    state["workspaces"][recovered["workspace_id"]]["path"] = str(repo)
+    fake_state.write_text(json.dumps(state))
+    assert call_worker("retry", "lost", "--run-id", "recover", check=False).returncode != 0
+    state["workspaces"][recovered["workspace_id"]]["path"] = recovered["worktree"]
+    del state["agents"][name]
+    fake_state.write_text(json.dumps(state))
+    call_worker("resume", "lost", "--run-id", "recover")
+    state = json.loads(fake_state.read_text())
+    assert state["agents"][name]["argv"] == expected_arguments
+    # A blocked launch can be retried only after it is ready, without spawning twice.
+    environment["FAKE_HERDR_BLOCK_START"] = "1"
+    blocked = call_worker("spawn", "--run-id", "blocked", "--repo", str(repo), "--name", "blocked",
+        "--goal", str(goals / "phase-01.md"), "--verify", str(verify_ok), check=False)
+    environment.pop("FAKE_HERDR_BLOCK_START")
+    assert blocked.returncode != 0
+    assert call_worker("retry", "blocked", "--run-id", "blocked", check=False).returncode != 0
+    blocked_task = json.loads((temp / "state/agent-runs/blocked.json").read_text())["tasks"]["blocked"]
+    state = json.loads(fake_state.read_text())
+    state["agents"][blocked_task["herdr_name"]]["agent_status"] = "idle"
+    fake_state.write_text(json.dumps(state))
+    refused = call_worker("retry", "blocked", "--run-id", "blocked", check=False)
+    assert refused.returncode != 0 and "Cannot attest effective permission" in refused.stderr
+    del state["agents"][blocked_task["herdr_name"]]
+    fake_state.write_text(json.dumps(state))
+    call_worker("retry", "blocked", "--run-id", "blocked")
+    # Legacy marker text and invalid state never count as verified completion.
+    beta_root = Path(planned["tasks"]["beta"]["worktree"])
+    run([str(goal_cli), "complete"], cwd=beta_root)
+    (beta_root / ".agent/COMPLETE").write_text("completed_at: legacy\n")
+    assert call_worker("collect", "beta", "--run-id", "org", check=False).returncode != 0
+
+print("agent-worker organization checks passed.")

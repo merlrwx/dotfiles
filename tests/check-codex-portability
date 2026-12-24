@@ -13,7 +13,7 @@ pi_instructions="$repo_root/dot_pi/agent/AGENTS.md.tmpl"
 pi_settings="$repo_root/dot_pi/agent/modify_settings.json.tmpl"
 pi_mcp="$repo_root/dot_pi/agent/mcp.json.tmpl"
 launcher="$repo_root/dot_local/bin/executable_herdr-launch"
-worker="$repo_root/dot_local/bin/executable_agent-worker"
+worker="$repo_root/dot_local/lib/agent_worker/launch.py"
 parallel_skill="$repo_root/dot_codex/skills/parallel-work/SKILL.md"
 theme="$repo_root/dot_codex/themes/gruvbox-material-hard.tmTheme"
 
@@ -91,9 +91,9 @@ jq -e '.mcpServers["homelab-mcp"].url == "https://mcp-server.home.arpa/mcp/" and
     <<<"$rendered_mcp" >/dev/null
 
 # Authentication and runtime state must remain local to each machine.
-if find "$repo_root/dot_codex" -type f \
+if [[ -n "$(find "$repo_root/dot_codex" -type f \
     \( -name 'auth.json' -o -name 'history.jsonl' -o -path '*/sessions/*' -o -path '*/cache/*' \) \
-    -print -quit | grep -q .; then
+    -print -quit)" ]]; then
     printf 'FAIL: runtime or authentication state is tracked under dot_codex\n' >&2
     exit 1
 fi

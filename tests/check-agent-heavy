@@ -55,8 +55,8 @@ code=0; "$heavy" --timeout 0.3 -- sh -c 'sleep 4321 & wait' 2>/dev/null || code=
 ! pgrep -f '^sleep 4321$' >/dev/null || fail 'a child outlived the time limit'
 
 # Verifiers and the Stop hook use the queue.
-for helper in agent-goal agent-worker agent-check; do
-    python3 - "$bin/executable_$helper" "$heavy" <<'PY'
+for helper in "$bin/executable_agent-goal" "$bin/executable_agent-check" "$bin/../lib/agent_worker/common.py"; do
+    python3 - "$helper" "$heavy" <<'PY'
 import importlib.machinery, importlib.util, sys
 sys.dont_write_bytecode = True
 loader = importlib.machinery.SourceFileLoader("helper", sys.argv[1])

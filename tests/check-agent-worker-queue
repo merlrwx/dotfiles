@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+from agent_worker_fixture import git, goal_cli, run, worker_fixture  # noqa: E402
+
+with worker_fixture(integrated=True) as fixture:
+    temp = fixture.temp
+    repo = fixture.repo
+    goals = fixture.goals
+    fake_state = fixture.fake_state
+    environment = fixture.environment
+    herdr_config = fixture.herdr_config
+    central = fixture.central
+    verify_ok = fixture.verify_ok
+    call_worker = fixture.call_worker
+
+    # Deferred same-repository tasks resolve HEAD only at first launch. Pinned
+    # hashes remain pinned and cannot accidentally consume a later dependency.
+    before_queue = git(repo, "rev-parse", "HEAD")
+    queue_plan = temp / "queue-plan.json"
+    queue_plan.write_text(json.dumps({"tasks": [
+        {"name": "producer", "repo": str(repo), "goal": str(goals / "phase-01.md"), "verify": str(verify_ok)},
+        {"name": "consumer", "repo": str(repo), "goal": str(goals / "phase-01.md"), "verify": "scripts/verify", "verify_input": ["scripts/verify-ab"], "depends_on": ["producer"]},
+        {"name": "pinned", "repo": str(repo), "goal": str(goals / "phase-01.md"), "verify": str(verify_ok), "depends_on": ["producer"], "base": before_queue},
+    ]}))
+    call_worker("plan", "--run-id", "sequential", "--file", str(queue_plan))
+    producer = json.loads(call_worker("launch", "--run-id", "sequential").stdout)
+    assert [task["name"] for task in producer] == ["producer"]
+    producer_root = Path(producer[0]["worktree"])
+    (producer_root / "queue-result.txt").write_text("dependency result\n")
+    run([str(goal_cli), "complete"], cwd=producer_root)
+    collected = json.loads(call_worker("collect", "producer", "--run-id", "sequential").stdout)
+    git(repo, "apply", collected["patch_path"])
+    git(repo, "add", "queue-result.txt")
+    git(repo, "commit", "-qm", "test: integrate queued producer")
+    after_queue = git(repo, "rev-parse", "HEAD")
+    call_worker("integrated", "producer", "--run-id", "sequential", "--at", "HEAD", "--checkout", str(repo))
+    # A permissive host umask must not change the queued verifier inventory.
+    previous_umask = os.umask(0o002)
+    try:
+        consumer = json.loads(call_worker("launch", "--run-id", "sequential").stdout)
+    finally:
+        os.umask(previous_umask)
+    assert [task["name"] for task in consumer] == ["consumer"]
+    assert consumer[0]["initial_base_commit"] == before_queue
+    assert consumer[0]["base_commit"] == after_queue
+    assert (Path(consumer[0]["worktree"]) / "queue-result.txt").read_text() == "dependency result\n"
+    seq = json.loads((temp / "state/agent-runs/sequential.json").read_text())
+    assert seq["tasks"]["pinned"]["status"] == "queued"
+    assert seq["tasks"]["pinned"]["base_commit"] == before_queue
+    assert call_worker("retry", "consumer", "--run-id", "sequential").returncode == 0
+    assert json.loads((temp / "state/agent-runs/sequential.json").read_text())["tasks"]["consumer"]["base_commit"] == after_queue
+
+    consumer_root = Path(consumer[0]["worktree"])
+    inventory = json.loads((consumer_root / ".agent/ACTIVE").read_text())["verify_inputs"]
+    # Even an internally valid activation must still match the worker contract.
+    active_file = consumer_root / ".agent/ACTIVE"
+    original_active = active_file.read_text()
+    for field, value in (("verify_inputs", []), ("continuation", "pi")):
+        record = json.loads(original_active)
+        record[field] = value
+        active_file.write_text(json.dumps(record))
+        inspected = json.loads(call_worker("inspect", "consumer", "--run-id", "sequential").stdout)
+        assert inspected["goal_state"] == "invalid", field
+    active_file.write_text(original_active)
+    assert [item["path"] for item in inventory] == ["scripts/verify-ab"]
+    helper = consumer_root / "scripts/verify-ab"
+    helper.write_text(helper.read_text() + "# changed pinned helper\n")
+    assert run([str(goal_cli), "complete"], cwd=consumer_root, check=False).returncode != 0
+    assert call_worker("collect", "consumer", "--run-id", "sequential", check=False).returncode != 0
+
+    # Config roots never silently fall back to cwd, including malformed types.
+    for setting in ('directory = ""', 'directory = "relative"', 'directory = 42', 'directory = ["/tmp"]', 'directory = '):
+        herdr_config.write_text('[worktrees]\n' + setting + '\n')
+        refused = call_worker("spawn", "--run-id", "bad-root", "--repo", str(repo), "--name", "bad-root",
+            "--goal", str(goals / "phase-01.md"), "--verify", str(verify_ok), check=False)
+        assert refused.returncode != 0 and ("root" in refused.stderr or "Invalid Herdr config" in refused.stderr)
+    herdr_config.write_text(f'[worktrees]\ndirectory = "{central}"\n')
+    for override in ("", "relative", "~someone/worktrees"):
+        refused = call_worker("spawn", "--run-id", "bad-root", "--repo", str(repo), "--name", "bad-root",
+            "--goal", str(goals / "phase-01.md"), "--verify", str(verify_ok), "--worktree-root", override, check=False)
+        assert refused.returncode != 0 and "nonempty absolute or ~/" in refused.stderr
+    environment.pop("HERDR_CONFIG_PATH")
+    xdg = temp / "xdg"
+    (xdg / "herdr").mkdir(parents=True)
+    (xdg / "herdr/config.toml").write_text(herdr_config.read_text())
+    environment["XDG_CONFIG_HOME"] = str(xdg)
+    pinned = json.loads(call_worker("spawn", "--run-id", "inputs", "--repo", str(repo), "--name", "inputs",
+        "--goal", str(goals / "phase-01.md"), "--verify", str(verify_ok),
+        "--verify-input", "scripts/verify-a", "--verify-input", "scripts/verify-b").stdout)
+    assert Path(pinned["worktree"]).is_relative_to(central)
+    assert len(json.loads((Path(pinned["worktree"]) / ".agent/ACTIVE").read_text())["verify_inputs"]) == 2
+    # Legacy task records remain readable but cannot authorize resource mutation.
+    legacy = dict(pinned)
+    legacy.pop("repository_id")
+    legacy.pop("herdr_name")
+    legacy_path = temp / "state/agent-runs/legacy.json"
+    legacy_path.write_text(json.dumps({"version": 1, "run_id": "legacy", "repo": str(repo), "tasks": {"inputs": legacy}}))
+    inspected = json.loads(call_worker("inspect", "inputs", "--run-id", "legacy").stdout)
+    assert not inspected["identity_proven"] and inspected["task"]["name"] == "inputs"
+    for verb in ("retry", "resume", "cleanup"):
+        refused = call_worker(verb, "inputs", "--run-id", "legacy", check=False)
+        assert refused.returncode != 0 and "identity proof" in refused.stderr
+
+    # Plan typos never silently downgrade an explicitly intended restriction to
+    # the full-access default, and validation is atomic for the whole plan.
+    invalid_plan = temp / "invalid-plan.json"
+    valid_entry = {"name": "valid", "repo": str(repo), "goal": str(goals / "phase-01.md"), "verify": str(verify_ok)}
+    workspaces_before = json.loads(fake_state.read_text())["workspaces"]
+    for invalid in (
+        dict(valid_entry, name="bad", permissions="read-only"),
+        dict(valid_entry, name="bad", permission_profile=["read-only"]),
+        dict(valid_entry, name="bad", permission_profile="readonly"),
+        dict(valid_entry, name="bad", depends_on="valid"),
+        dict(valid_entry, name="bad", depends_on=[42]),
+        dict(valid_entry, name="bad", verify_input="scripts/verify-a"),
+        dict(valid_entry, name=42), "not an object",
+    ):
+        invalid_plan.write_text(json.dumps({"tasks": [valid_entry, invalid]}))
+        rejected = call_worker("plan", "--run-id", "invalid-plan", "--file", str(invalid_plan), check=False)
+        assert rejected.returncode != 0
+        assert not (temp / "state/agent-runs/invalid-plan.json").exists()
+    assert json.loads(fake_state.read_text())["workspaces"] == workspaces_before
+
+    # A freshly verified different goal using the same verifier cannot satisfy
+    # this worker's original task, nor can reactivation of identical goal text.
+    pinned_root = Path(pinned["worktree"])
+    original_goal = (pinned_root / ".agent/GOAL.md").read_text()
+    (pinned_root / ".agent/ACTIVE").unlink()
+    (pinned_root / ".agent/GOAL.md").write_text(original_goal + "\nDifferent task.\n")
+    run([str(goal_cli), "start", "--verify", ".agent/VERIFY"], cwd=pinned_root)
+    run([str(goal_cli), "complete"], cwd=pinned_root)
+    assert call_worker("collect", "inputs", "--run-id", "inputs", check=False).returncode != 0
+    (pinned_root / ".agent/COMPLETE").unlink()
+    (pinned_root / ".agent/GOAL.md").write_text(original_goal)
+    run([str(goal_cli), "start", "--verify", ".agent/VERIFY"], cwd=pinned_root)
+    assert call_worker("resume", "inputs", "--run-id", "inputs", check=False).returncode != 0
+    run([str(goal_cli), "complete"], cwd=pinned_root)
+    assert call_worker("collect", "inputs", "--run-id", "inputs", check=False).returncode != 0
+
+print("agent-worker queue checks passed.")

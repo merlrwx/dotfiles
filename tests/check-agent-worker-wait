@@ -1,0 +1,70 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+from agent_worker_fixture import goal_cli, run, worker_fixture, worker_script  # noqa: E402
+
+with worker_fixture(integrated=True) as fixture:
+    repo = fixture.repo
+    goals = fixture.goals
+    fake_state = fixture.fake_state
+    environment = fixture.environment
+    verify_ok = fixture.verify_ok
+    call_worker = fixture.call_worker
+
+    # wait reports verified workers and those that stopped without finishing.
+    environment["CLAUDE_CODE_SESSION_ID"] = "coordinator"
+    waiters = {name: json.loads(call_worker("spawn", "--run-id", "wait", "--repo", str(repo), "--name", name,
+        "--goal", str(goals / "phase-01.md"), "--verify", str(verify_ok), "--kind", "claude",
+        "--max-turns", "7", "--max-minutes", "90").stdout) for name in ("done", "stuck")}
+    environment.pop("CLAUDE_CODE_SESSION_ID")
+    done_root, stuck_root = (Path(waiters[name]["worktree"]) for name in ("done", "stuck"))
+    record = json.loads((done_root / ".agent/ACTIVE").read_text())
+    assert (record["max_turns"], record["max_minutes"]) == (7, 90)
+    assert json.loads((done_root / ".agent/SESSION").read_text())["session_id"] is None, "coordinator must not own it"
+    timed_out = call_worker("wait", "--run-id", "wait", "--timeout", "1", check=False)
+    assert timed_out.returncode == 1 and json.loads(timed_out.stdout)["timed_out"]
+
+    def wait_while(change, *args: str) -> dict:
+        process = subprocess.Popen([sys.executable, str(worker_script), "wait", "--run-id", "wait", "--timeout", "20", *args],
+                                   env=environment, stdout=subprocess.PIPE, text=True)
+        time.sleep(0.5)
+        assert process.poll() is None, "wait returned before anything changed"
+        change()
+        output = process.communicate(timeout=25)[0]
+        assert process.returncode == 0, output
+        return {item["name"]: item["outcome"] for item in json.loads(output)["settled"]}
+
+    def set_agent(name: str, status: str) -> None:
+        state = json.loads(fake_state.read_text())
+        state["agents"][waiters[name]["herdr_name"]]["agent_status"] = status
+        replacement = fake_state.with_suffix(".new")
+        replacement.write_text(json.dumps(state))
+        replacement.replace(fake_state)
+
+    def finish() -> None:
+        run([str(goal_cli), "complete"], cwd=done_root)
+        set_agent("done", "idle")
+
+    assert wait_while(finish) == {"done": "ready"}
+    assert wait_while(lambda: set_agent("stuck", "idle"), "stuck") == {"stuck": "attention"}
+    assert call_worker("wait", "missing", "--run-id", "wait", check=False).returncode != 0
+    # Budgets that a runtime cannot honour are refused instead of ignored.
+    for kind, option in (("codex", "--max-minutes"), ("pi", "--max-turns")):
+        refused = call_worker("spawn", "--run-id", "budget", "--repo", str(repo), "--name", "budget",
+            "--goal", str(goals / "phase-01.md"), "--verify", str(verify_ok), "--kind", kind, option, "5", check=False)
+        assert refused.returncode != 0 and "support" in refused.stderr
+
+    # Edits after completion are visible, and collection verifies them again.
+    (done_root / "late.txt").write_text("late\n")
+    stale = {item["name"]: item["stale"] for item in json.loads(call_worker("status", "--run-id", "wait").stdout)}
+    assert stale == {"done": True, "stuck": False}
+    call_worker("collect", "done", "--run-id", "wait")
+
+print("agent-worker wait checks passed.")
