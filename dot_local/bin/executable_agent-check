@@ -16,6 +16,7 @@ import subprocess
 import sys
 
 OUTPUT_LINES = 60
+QUEUE_GAVE_UP = 75  # agent-heavy ran out of time.
 
 
 def git(root: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
@@ -37,6 +38,13 @@ def fingerprint(root: Path) -> str | None:
         if path.is_file() and not path.is_symlink():
             digest.update(hashlib.sha256(path.read_bytes()).digest())
     return digest.hexdigest()
+
+
+def queued(command: list[str], *options: str) -> list[str]:
+    """Run through agent-heavy, when installed, so checks cannot pile up on the host."""
+    here = Path(__file__).resolve()
+    helper = here.with_name(here.name.replace("agent-check", "agent-heavy"))
+    return [str(helper), *options, "--", *command] if os.access(helper, os.X_OK) else command
 
 
 def hook_stop() -> int:
@@ -75,11 +83,18 @@ def hook_stop() -> int:
 
     timeout = int(os.environ.get("AGENT_CHECK_TIMEOUT", "540"))
     try:
-        result = subprocess.run(["mise", "run", "check"], cwd=root, text=True,
+        command = ["mise", "run", "check"]
+        # The hook itself is time-limited, so waiting for a slot counts too.
+        queue = queued(command, "--total", str(timeout))
+        result = subprocess.run(queue, cwd=root, text=True,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                timeout=timeout)
+                                timeout=timeout + 10 if queue != command else timeout)
+        gave_up = queue != command and result.returncode == QUEUE_GAVE_UP
     except subprocess.TimeoutExpired:
-        print(json.dumps({"systemMessage": f"mise run check exceeded {timeout}s; not enforced"}))
+        gave_up = True
+    if gave_up:
+        print(json.dumps({"systemMessage": f"mise run check did not finish in {timeout}s, including any "
+                                           "wait for other heavy jobs; not enforced"}))
         return 0
     if result.returncode == 0:
         if state:

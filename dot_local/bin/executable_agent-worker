@@ -41,6 +41,7 @@ REQUIRED_GOAL_HEADINGS = (
 HERDR_TIMEOUT = 120
 HERDR_WORKTREE_TIMEOUT = 600
 DEFAULT_VERIFY_TIMEOUT = 3600
+QUEUE_GAVE_UP = 75  # agent-heavy stopped the command.
 # A new worker needs room for its agent plus a build; see require_resources.
 DEFAULT_MIN_MEMORY_MB = 1536
 DEFAULT_MIN_DISK_MB = 5120
@@ -96,21 +97,44 @@ def diff_bytes(root: Path, base: str, env: dict[str, str]) -> bytes:
     return result.stdout
 
 
+def queued(command: list[str], *options: str) -> list[str]:
+    """Run through agent-heavy, when installed, so checks cannot pile up on the host."""
+    here = Path(__file__).resolve()
+    helper = here.with_name(here.name.replace("agent-worker", "agent-heavy"))
+    return [str(helper), *options, "--", *command] if os.access(helper, os.X_OK) else command
+
+
+def stop_group(process: subprocess.Popen[Any]) -> None:
+    """Stop a command that is still running, letting agent-heavy stop its own child first."""
+    if process.poll() is not None:
+        return
+    process.terminate()
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        process.wait(5)
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(process.pid, signal.SIGKILL)
+    process.wait()
+
+
 def run_verifier(verifier: Path, root: Path) -> None:
     try:
         timeout = float(os.environ.get("AGENT_VERIFY_TIMEOUT", DEFAULT_VERIFY_TIMEOUT))
     except ValueError as error:
         raise WorkerError("AGENT_VERIFY_TIMEOUT must be a number of seconds (0 disables it).") from error
-    process = subprocess.Popen([str(verifier)], cwd=root, encoding="utf-8", errors="replace",
+    late = f"{verifier} exceeded {timeout:g}s; set AGENT_VERIFY_TIMEOUT if it needs longer."
+    command = [str(verifier)]
+    # The limit covers the verifier, not the time it spends waiting for a slot.
+    queue = queued(command, *(["--timeout", f"{timeout:g}"] if timeout > 0 else []))
+    process = subprocess.Popen(queue, cwd=root, encoding="utf-8", errors="replace",
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
     try:
-        output, errors = process.communicate(timeout=timeout if timeout > 0 else None)
+        output, errors = process.communicate(timeout=timeout if timeout > 0 and queue == command else None)
     except subprocess.TimeoutExpired as error:
-        raise WorkerError(f"{verifier} exceeded {timeout:g}s; set AGENT_VERIFY_TIMEOUT if it needs longer.") from error
+        raise WorkerError(late) from error
     finally:
-        if process.poll() is None:
-            os.killpg(process.pid, signal.SIGKILL)
-            process.wait()
+        stop_group(process)
+    if queue != command and process.returncode == QUEUE_GAVE_UP:
+        raise WorkerError(late)
     if process.returncode:
         raise WorkerError(f"{verifier} failed: {errors.strip() or output.strip() or f'exit code {process.returncode}'}")
 

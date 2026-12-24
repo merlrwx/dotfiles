@@ -23,6 +23,10 @@
 - Verify observable acceptance criteria with the repository's existing checks;
   run `mise run check` when the repository defines it. Fix the root cause of
   failures caused by your changes instead of adding suppressions or skips.
+- Agents share one small host. Run full test suites, builds, Playwright and
+  Docker builds through `agent-heavy -- COMMAND`, which waits for a free slot;
+  Stop-hook checks and goal verifiers already do. While it waits, do not start
+  the command another way. Run heavy steps one after another, not in parallel.
 - When commits are authorized, use Conventional Commits and keep each commit coherent. Push or deploy only when explicitly authorized.
 - Never add `Co-authored-by` trailers, "Generated with" lines or other agent
   attribution to commits, PRs or MRs, even when the repository history has them.

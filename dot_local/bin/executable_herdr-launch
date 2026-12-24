@@ -2,6 +2,14 @@
 
 set -euo pipefail
 
+# A host can cap agents by installing a systemd user slice named agents.slice.
+# Starting Herdr there keeps its panes out of the SSH login's own session, so
+# busy agents cannot starve a new login. Panes already inside Herdr stay put.
+if [[ ${HERDR_ENV:-} != 1 && -e ${AGENTS_SLICE:-/etc/systemd/user/agents.slice} &&
+    -S ${XDG_RUNTIME_DIR:-/nonexistent}/systemd/private ]]; then
+    exec systemd-run --user --scope --quiet --collect --slice=agents.slice -- herdr "$@"
+fi
+
 # `exec` performs command lookup without expanding the interactive shell
 # function that points `herdr` here.
 exec herdr "$@"

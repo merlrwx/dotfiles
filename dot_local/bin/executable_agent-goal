@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import argparse
 import hashlib
 import json
@@ -33,6 +34,7 @@ STATE_FILES = (
 # its own ceiling on Stop-hook continuations.
 DEFAULT_MAX_TURNS = 50
 DEFAULT_VERIFY_TIMEOUT = 3600
+QUEUE_GAVE_UP = 75  # agent-heavy stopped the command.
 
 
 class GoalError(RuntimeError):
@@ -119,22 +121,44 @@ def tree_state(root: Path) -> str:
         return git(root, "write-tree", env=env).stdout.strip()
 
 
+def queued(command: list[str], *options: str) -> list[str]:
+    """Run through agent-heavy, when installed, so checks cannot pile up on the host."""
+    here = Path(__file__).resolve()
+    helper = here.with_name(here.name.replace("agent-goal", "agent-heavy"))
+    return [str(helper), *options, "--", *command] if os.access(helper, os.X_OK) else command
+
+
+def stop_group(process: subprocess.Popen[bytes]) -> None:
+    """Stop a command that is still running, letting agent-heavy stop its own child first."""
+    if process.poll() is not None:
+        return
+    process.terminate()
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        process.wait(5)
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(process.pid, signal.SIGKILL)
+    process.wait()
+
+
 def run_verifier(verifier: Path, root: Path) -> int:
     try:
         timeout = float(os.environ.get("AGENT_VERIFY_TIMEOUT", DEFAULT_VERIFY_TIMEOUT))
     except ValueError as error:
         raise GoalError("AGENT_VERIFY_TIMEOUT must be a number of seconds (0 disables it)") from error
-    process = subprocess.Popen([str(verifier)], cwd=root, start_new_session=True)
+    late = f"verification exceeded {timeout:g}s; set AGENT_VERIFY_TIMEOUT if it needs longer"
+    command = [str(verifier)]
+    # The limit covers the verifier, not the time it spends waiting for a slot.
+    queue = queued(command, *(["--timeout", f"{timeout:g}"] if timeout > 0 else []))
+    process = subprocess.Popen(queue, cwd=root, start_new_session=True)
     try:
-        return process.wait(timeout if timeout > 0 else None)
+        code = process.wait(timeout if timeout > 0 and queue == command else None)
+        if queue != command and code == QUEUE_GAVE_UP:
+            raise GoalError(late)
+        return code
     except subprocess.TimeoutExpired as error:
-        raise GoalError(
-            f"verification exceeded {timeout:g}s; set AGENT_VERIFY_TIMEOUT if it needs longer"
-        ) from error
+        raise GoalError(late) from error
     finally:
-        if process.poll() is None:
-            os.killpg(process.pid, signal.SIGKILL)
-            process.wait()
+        stop_group(process)
 
 
 def ensure_local_exclude(root: Path) -> None:

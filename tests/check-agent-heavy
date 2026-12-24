@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# agent-heavy limits how many heavy commands run at once and never hides a result.
+set -euo pipefail
+
+repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+bin="$repo_root/dot_local/bin"
+heavy="$bin/executable_agent-heavy"
+root="$(mktemp -d)"
+trap 'touch "$root/go"; wait; rm -rf -- "$root"' EXIT
+fail() { printf 'FAIL: %s\n' "$1" >&2; exit 1; }
+until_true() { for _ in $(seq 100); do "$@" && return; sleep 0.05; done; fail "timed out: $*"; }
+in_use() { [[ "$("$heavy" --status | tail -1)" == "$1 of "* ]]; }
+
+export XDG_STATE_HOME="$root/state" AGENT_HEAVY_SETTLE=0 AGENT_HEAVY_MIN_MEMORY_MB=0
+unset AGENT_HEAVY_HELD AGENT_HEAVY_SLOTS
+hold="until [ -e '$root/go' ]; do sleep 0.05; done"
+
+code=0; "$heavy" -- sh -c 'exit 7' || code=$?
+[[ $code == 7 ]] || fail "exit code was $code"
+code=0; "$heavy" -- sh -c 'kill -TERM $$' || code=$?
+[[ $code == 143 ]] || fail "signal exit code was $code"
+[[ "$("$heavy" -- printf '%s|' 'a b' --wait)" == 'a b|--wait|' ]] || fail 'arguments changed'
+code=0; "$heavy" -- "$root/missing" 2>/dev/null || code=$?
+[[ $code == 127 ]] || fail "missing command returned $code"
+
+"$heavy" -- sh -c "$hold" & "$heavy" -- sh -c "$hold" &
+until_true in_use 2
+code=0; "$heavy" --wait 0.3 -- touch "$root/third" 2>"$root/err" || code=$?
+[[ $code == 75 && ! -e $root/third ]] || fail 'a third job ran beside two others'
+grep -q 'already running' "$root/err" || fail 'no reason was given'
+AGENT_HEAVY_HELD=1 "$heavy" --wait 0 -- true || fail 'a nested job waited for its own slot'
+AGENT_HEAVY_SLOTS=0 "$heavy" --wait 0 -- true || fail 'the queue could not be disabled'
+"$heavy" -- touch "$root/queued" 2>/dev/null & queued=$!
+sleep 0.3; [[ ! -e $root/queued ]] || fail 'a queued job did not wait'
+touch "$root/go"; wait "$queued"
+[[ -e $root/queued ]] || fail 'a queued job never ran'
+wait; rm "$root/go"
+
+# The first job always runs; a second needs memory and a settled first job.
+AGENT_HEAVY_MIN_MEMORY_MB=999999999 "$heavy" -- sh -c "$hold" & first=$!
+until_true in_use 1
+if [[ -r /proc/meminfo ]]; then
+    ! AGENT_HEAVY_MIN_MEMORY_MB=999999999 "$heavy" --wait 0 -- true 2>"$root/err" || fail 'memory was ignored'
+    grep -q 'MiB of memory is available' "$root/err" || fail 'memory reason missing'
+fi
+! AGENT_HEAVY_SETTLE=600 "$heavy" --wait 0 -- true 2>/dev/null || fail 'settle time was ignored'
+
+# A killed holder releases its slot.
+kill -KILL "$first"; wait "$first" 2>/dev/null || true
+until_true in_use 0; touch "$root/go"
+
+# A time limit stops the command's children too.
+code=0; "$heavy" --timeout 0.3 -- sh -c 'sleep 4321 & wait' 2>/dev/null || code=$?
+[[ $code == 75 ]] || fail "time limit returned $code"
+! pgrep -f '^sleep 4321$' >/dev/null || fail 'a child outlived the time limit'
+
+# Verifiers and the Stop hook use the queue.
+for helper in agent-goal agent-worker agent-check; do
+    python3 - "$bin/executable_$helper" "$heavy" <<'PY'
+import importlib.machinery, importlib.util, sys
+sys.dont_write_bytecode = True
+loader = importlib.machinery.SourceFileLoader("helper", sys.argv[1])
+module = importlib.util.module_from_spec(importlib.util.spec_from_loader("helper", loader))
+loader.exec_module(module)
+assert module.queued(["x"], "--total", "5") == [sys.argv[2], "--total", "5", "--", "x"]
+PY
+done
+
+# Herdr starts in the capped slice only where the host defines one.
+mkdir "$root/bin" "$root/run" "$root/run/systemd"
+for name in herdr systemd-run; do
+    printf '#!/bin/sh\necho %s "$@"\n' "$name" >"$root/bin/$name"; chmod +x "$root/bin/$name"
+done
+python3 -c 'import socket,sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$root/run/systemd/private"
+touch "$root/agents.slice"
+launch() { env -u HERDR_ENV PATH="$root/bin:$PATH" XDG_RUNTIME_DIR="$root/run" "$@" bash "$bin/executable_herdr-launch" --session s; }
+[[ "$(launch AGENTS_SLICE="$root/agents.slice")" == 'systemd-run --user --scope --quiet --collect --slice=agents.slice -- herdr --session s' ]] || fail 'Herdr was not capped'
+[[ "$(launch AGENTS_SLICE="$root/none")" == 'herdr --session s' ]] || fail 'Herdr needs no slice'
+[[ "$(launch AGENTS_SLICE="$root/agents.slice" HERDR_ENV=1)" == 'herdr --session s' ]] || fail 'a pane was moved'
+echo 'agent-heavy checks passed.'
