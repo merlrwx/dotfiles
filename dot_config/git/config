@@ -1,0 +1,24 @@
+# Shared Git defaults for hosts and DevPod workspaces. Identity, credentials and
+# host-specific settings stay in ~/.gitconfig, which overrides this file.
+[init]
+	defaultBranch = main
+
+[fetch]
+	prune = true
+
+[pull]
+	ff = only
+
+[merge]
+	conflictStyle = zdiff3
+
+[rerere]
+	enabled = true
+
+[core]
+	pager = "if command -v delta >/dev/null 2>&1; then exec delta; else exec less -FRX; fi"
+
+[delta]
+	navigate = true
+	line-numbers = true
+	syntax-theme = gruvbox-dark

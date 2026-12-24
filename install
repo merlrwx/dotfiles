@@ -16,6 +16,7 @@ source_line='[[ -r "$HOME/.config/merlrwx/devpod.bashrc" ]] && source "$HOME/.co
 
 install -Dm0644 "$dotfiles_root/assets/devpod/bashrc" "$workspace_bashrc"
 install -Dm0644 "$dotfiles_root/assets/devpod/gitconfig" "$workspace_gitconfig"
+install -Dm0644 "$dotfiles_root/dot_config/git/config" "$workspace_config/gitconfig.shared"
 install -Dm0644 "$dotfiles_root/dot_config/starship.toml" \
     "$HOME/.config/starship.toml"
 install -Dm0644 "$dotfiles_root/dot_config/bash/aliases" \

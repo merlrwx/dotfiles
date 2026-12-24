@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# The shared Git defaults load on hosts and through the DevPod include.
+set -euo pipefail
+
+repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+home="$(mktemp -d)"
+trap 'rm -rf -- "$home"' EXIT
+
+fail() {
+    printf 'FAIL: %s\n' "$1" >&2
+    exit 1
+}
+in_home() { env -u GIT_CONFIG_GLOBAL -u XDG_CONFIG_HOME HOME="$home" GIT_CONFIG_NOSYSTEM=1 "$@"; }
+
+install -Dm0644 "$repo_root/dot_config/git/config" "$home/.config/git/config"
+printf '[pull]\n\tff = true\n' >"$home/.gitconfig"
+[[ "$(in_home git config --get merge.conflictStyle)" == zdiff3 ]] || fail 'host defaults are not loaded'
+[[ "$(in_home git config --get pull.ff)" == true ]] || fail '~/.gitconfig does not override the defaults'
+
+# The pager works with and without delta installed.
+in_home git init -q "$home/repo"
+printf 'one\n' >"$home/repo/file"
+in_home git -C "$home/repo" add file
+pager="$(in_home git config --get core.pager)"
+mkdir "$home/bin"
+printf '#!/bin/sh\necho delta\n' >"$home/bin/delta"
+printf '#!/bin/sh\necho less\n' >"$home/bin/less"
+chmod +x "$home/bin/"*
+[[ "$(PATH="$home/bin:/bin" /bin/sh -c "$pager" </dev/null)" == delta ]] || fail 'delta is not used'
+rm "$home/bin/delta"
+[[ "$(PATH="$home/bin" /bin/sh -c "$pager" </dev/null)" == less ]] || fail 'the pager does not fall back to less'
+
+rm -r "$home/.config"
+install -Dm0644 "$repo_root/assets/devpod/gitconfig" "$home/.config/merlrwx/gitconfig"
+install -Dm0644 "$repo_root/dot_config/git/config" "$home/.config/merlrwx/gitconfig.shared"
+printf '[include]\n\tpath = %s/.config/merlrwx/gitconfig\n' "$home" >"$home/.gitconfig"
+[[ "$(in_home git config --get rerere.enabled)" == true ]] || fail 'DevPod does not include the shared defaults'
+[[ "$(in_home git config --get safe.directory)" == '/workspaces/*' ]] || fail 'DevPod safe directory is missing'
+
+printf 'Git configuration checks passed.\n'
