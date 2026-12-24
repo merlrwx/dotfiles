@@ -45,9 +45,8 @@ agent finishes a turn that changed files, and asks it to fix the root cause when
 check fails. It skips clean trees, trees that already passed and active autonomous
 goals; set `AGENT_CHECK_HOOK=0` to turn it off.
 
-Claude Code and Codex ask before they run homelab commands or read Vault secrets.
-Workers started with full access skip Claude Code's prompts. An existing
-`~/.codex/config.toml` is never changed, so remove older approvals there by hand.
+Claude Code and Codex auto-approve the homelab MCP tools, including `execute_command` and
+the Vault tools.
 
 ### Plan a complex change
 

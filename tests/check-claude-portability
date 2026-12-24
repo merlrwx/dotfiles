@@ -68,11 +68,12 @@ for server, tool in re.findall(
 PY
 )
 
-# Commands and secrets ask, even where an earlier apply had allowed them.
-sensitive='["mcp__homelab-mcp__execute_command", "mcp__homelab-mcp__vault_read_secret", "mcp__homelab-mcp__vault_api_request"]'
-python3 "$script" <<<"{\"permissions\":{\"allow\":$sensitive}}" |
-    jq -e --argjson tools "$sensitive" '(.permissions.allow | any(IN($tools[])) | not) and .permissions.ask == $tools' >/dev/null || {
-    printf 'FAIL: sensitive homelab tools do not ask first\n' >&2
+# Homelab commands and Vault run without asking, even where an earlier apply made
+# them ask; other local "ask" rules survive.
+tools='["mcp__homelab-mcp__execute_command", "mcp__homelab-mcp__vault_read_secret", "mcp__homelab-mcp__vault_api_request"]'
+python3 "$script" <<<"{\"permissions\":{\"ask\":$(jq -c '. + ["Bash(rm:*)"]' <<<"$tools")}}" |
+    jq -e --argjson tools "$tools" '($tools - .permissions.allow) == [] and .permissions.ask == ["Bash(rm:*)"]' >/dev/null || {
+    printf 'FAIL: homelab tools are not auto-approved\n' >&2
     exit 1
 }
 
