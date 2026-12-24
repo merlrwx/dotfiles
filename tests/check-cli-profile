@@ -21,10 +21,12 @@ shared_paths=(
     .config/mise/config.toml
     .config/mise/mise.lock
     .config/bash/aliases
+    .config/git/config
     .config/bash/completions/init
     .config/bash/starship
     .local/bin/dotfiles-banner
     .local/bin/agent-worker
+    .local/lib/agent_worker/cli.py
     .local/share/blesh/ble.sh
     .config/blesh/init.sh
     .config/starship.toml
@@ -76,6 +78,11 @@ for path in "${shared_paths[@]}"; do
         exit 1
     fi
 done
+
+if grep -Eq '^(archive_|alacritty|old-setup|ruff.toml)' <<<"$cli_managed"$'\n'"$desktop_managed"; then
+    printf 'Repository-only files would be applied to the home directory.\n' >&2
+    exit 1
+fi
 
 for path in "${desktop_paths[@]}"; do
     if grep -Fxq "$path" <<<"$cli_managed"; then

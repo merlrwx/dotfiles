@@ -3,10 +3,10 @@ old-setup
 install
 README.md
 mise.toml
+mise.lock
 .config/agents/**
-alacritty/**
-archive_*/**
-**/archive_*/**
+archive_*
+ruff.toml
 
 # Source-only archives consumed by chezmoi scripts.
 assets/**
