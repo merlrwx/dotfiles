@@ -20,7 +20,7 @@ printf '# Goal\n\n## Outcome\n\nPass the verifier.\n' > "$test_root/.agent/GOAL.
 
 (cd "$test_root" && "$agent_goal" start)
 git -C "$test_root" check-ignore -q .agent/GOAL.md
-(cd "$test_root" && "$agent_goal" status) | grep -q 'Status: active'
+[[ "$(cd "$test_root" && "$agent_goal" status)" == *'Status: active'* ]]
 
 hook_output="$(printf '{"cwd":"%s","hook_event_name":"Stop","stop_hook_active":false}\n' "$test_root" | "$agent_goal" hook-stop)"
 python3 -c 'import json,sys; assert json.load(sys.stdin)["decision"] == "block"' <<< "$hook_output"
@@ -39,7 +39,7 @@ if (cd "$test_root" && "$agent_goal" complete >/dev/null 2>&1); then
 fi
 git -C "$test_root" restore scripts/verify
 (cd "$test_root" && "$agent_goal" complete)
-(cd "$test_root" && "$agent_goal" status) | grep -q 'Status: complete'
+[[ "$(cd "$test_root" && "$agent_goal" status)" == *'Status: complete'* ]]
 (cd "$test_root" && "$agent_goal" clear --force)
 
 mkdir -p "$test_root/.agent"
@@ -56,7 +56,7 @@ git -C "$test_root" restore tracked.txt
     --evidence checked \
     --attempted fallback \
     --unblock restore)
-(cd "$test_root" && "$agent_goal" status) | grep -q 'Status: blocked'
+[[ "$(cd "$test_root" && "$agent_goal" status)" == *'Status: blocked'* ]]
 hook_output="$(printf '{"cwd":"%s","hook_event_name":"Stop","stop_hook_active":true}\n' "$test_root" | "$agent_goal" hook-stop)"
 [[ "$hook_output" == '{}' ]]
 (cd "$test_root" && "$agent_goal" resume)

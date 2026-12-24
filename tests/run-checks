@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Run every check, three at a time by default, and report all failures. Each
+# check's output is printed whole when it finishes.
+set -uo pipefail
+
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." || exit 1
+logs="$(mktemp -d)"
+trap 'rm -rf -- "$logs"' EXIT
+
+run_check() {
+    local name=${1##*/} started=$SECONDS status=passed
+    "$1" >"$2/$name.log" 2>&1 || status=FAILED
+    [[ $status == passed ]] || : >"$2/$name.failed"
+    # One write per check keeps parallel output from interleaving.
+    printf '%s\n' "==> $1 $status ($((SECONDS - started))s)
+$(<"$2/$name.log")"
+}
+export -f run_check
+
+checks=(tests/check-*)
+printf '%s\0' "${checks[@]}" |
+    xargs -0 -P "${CHECK_JOBS:-3}" -I{} bash -c 'run_check "$1" "$2"' _ {} "$logs"
+
+shopt -s nullglob
+failed=("$logs"/*.failed)
+if ((${#failed[@]})); then
+    failed=("${failed[@]##*/}")
+    printf 'FAILED: %s\n' "${failed[*]%.failed}" >&2
+    exit 1
+fi
+printf 'All %s dotfiles checks passed.\n' "${#checks[@]}"

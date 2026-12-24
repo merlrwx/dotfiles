@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Lint shell, Python and workflow files, and look for committed secrets.
+set -euo pipefail
+
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+rendered="$(mktemp -d)"
+trap 'rm -rf -- "$rendered"' EXIT
+
+mapfile -t files < <(git ls-files --cached --others --exclude-standard -- ':!*.tmpl')
+shell=(dot_bashrc dot_bash_profile dot_config/bash/* assets/devpod/bashrc)
+python=()
+for file in "${files[@]}"; do
+    [[ -f $file ]] || continue
+    IFS= read -r first <"$file" 2>/dev/null || true
+    case $first in
+        '#!'*python3) python+=("$file") ;;
+        '#!'*sh) shell+=("$file") ;;
+    esac
+    [[ $file != *.py ]] || python+=("$file")
+done
+[[ ! -d dot_config/bash/completions ]] || shell+=(dot_config/bash/completions/init)
+for template in .chezmoiscripts/*.tmpl; do
+    script="$rendered/$(basename "$template" .tmpl)"
+    chezmoi --source "$PWD" --override-data '{"profile":"fedora-sway","wsl":true,"homelab_mcp_url":"https://mcp.example"}' \
+        execute-template <"$template" >"$script"
+    shell+=("$script")
+done
+
+sources=()
+for file in "${shell[@]}"; do
+    [[ ! -f $file ]] || sources+=("$file")
+done
+# Excluded: sourcing generated files (SC1090), comparisons of rendered template
+# values (SC2050) and literal "~" in messages and searched text (SC2088).
+shellcheck --shell=bash --severity=warning --exclude=SC1090,SC2050,SC2088 "${sources[@]}"
+ruff check --no-cache --quiet "${python[@]}"
+actionlint
+gitleaks git --no-banner --redact --log-level error .
+gitleaks dir --no-banner --redact --log-level error .
+
+printf 'Lint checks passed: %s shell and %s Python files.\n' "${#sources[@]}" "${#python[@]}"

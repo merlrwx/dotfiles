@@ -1,0 +1,37 @@
+name: check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      # The checks use the same locked tool versions as the hosts.
+      MISE_GLOBAL_CONFIG_FILE: ${{ github.workspace }}/dot_config/mise/config.toml
+      # Install only what the checks need, not every global tool.
+      MISE_TASK_RUN_AUTO_INSTALL: "false"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # gitleaks scans the whole history
+          persist-credentials: false
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+        with:
+          version: 2026.12.11
+          install: false
+      - name: Install the tools the checks use
+        run: >-
+          mise install actionlint gitleaks ruff shellcheck
+          chezmoi delta fzf jq neovim node python starship tmux zoxide
+      - run: mise run check

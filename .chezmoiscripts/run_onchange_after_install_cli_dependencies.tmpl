@@ -45,7 +45,7 @@ done
 
 ((${#missing_packages[@]} == 0)) || install_packages
 
-if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files docker.service --no-legend | grep -q docker.service; then
+if command -v systemctl >/dev/null 2>&1 && [[ "$(systemctl list-unit-files docker.service --no-legend)" == *docker.service* ]]; then
     if ! systemctl is-active --quiet docker.service; then
         sudo systemctl enable --now docker.service
     fi

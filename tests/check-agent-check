@@ -42,7 +42,7 @@ output="$(hook)"
 jq -e '.decision == "block" and (.reason | contains("lint: broken file")) and (.reason | contains("root cause"))' <<<"$output" >/dev/null ||
     fail "failing check did not block: $output"
 [[ "$(hook true)" == '{}' ]] || fail 'stop_hook_active must not block twice'
-AGENT_CHECK_HOOK=0 hook | grep -qx '{}' || fail 'AGENT_CHECK_HOOK=0 did not disable the hook'
+[[ "$(AGENT_CHECK_HOOK=0 hook)" == '{}' ]] || fail 'AGENT_CHECK_HOOK=0 did not disable the hook'
 
 rm "$repo/broken"
 printf 'change\n' >"$repo/feature.txt"
@@ -61,6 +61,6 @@ rm -r "$repo/.agent"
 chmod -x "$repo/check.sh"
 [[ "$(hook)" == '{}' ]] || fail 'repository without a check task should be skipped'
 
-printf '{"cwd":"%s"}' "$root" | "$agent_check" hook-stop | grep -qx '{}' || fail 'non-repository should be skipped'
+[[ "$(printf '{"cwd":"%s"}' "$root" | "$agent_check" hook-stop)" == '{}' ]] || fail 'non-repository should be skipped'
 
 printf 'agent-check checks passed.\n'
