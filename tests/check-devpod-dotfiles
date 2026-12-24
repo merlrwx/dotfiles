@@ -39,8 +39,8 @@ with TemporaryDirectory(prefix="devpod-dotfiles-") as temp_dir:
         "  '-fsSL https://mise.run')\n"
         "    printf 'mise-installer\\n' >>\"$HOME/curl-installer-calls\"\n"
         "    cat <<'INSTALLER'\n"
-        "#!/usr/bin/env bash\n"
-        "set -euo pipefail\n"
+        "#!/bin/sh\n"
+        "set -eu\n"
         "install -d -m 0755 \"$(dirname -- \"$MISE_INSTALL_PATH\")\"\n"
         "cat >\"$MISE_INSTALL_PATH\" <<'MISE'\n"
         "#!/usr/bin/env bash\n"
@@ -71,8 +71,8 @@ with TemporaryDirectory(prefix="devpod-dotfiles-") as temp_dir:
         "  '-fsSL https://chatgpt.com/codex/install.sh')\n"
         "    printf 'installed\\n' >>\"$HOME/codex-installer-calls\"\n"
         "    cat <<'INSTALLER'\n"
-        "#!/usr/bin/env bash\n"
-        "set -euo pipefail\n"
+        "#!/bin/sh\n"
+        "set -eu\n"
         "install -d -m 0755 \"$CODEX_INSTALL_DIR\"\n"
         "cat >\"$CODEX_INSTALL_DIR/codex\" <<'CODEX'\n"
         "#!/usr/bin/env bash\n"
@@ -84,8 +84,8 @@ with TemporaryDirectory(prefix="devpod-dotfiles-") as temp_dir:
         "  '-fsSL https://claude.ai/install.sh')\n"
         "    printf 'installed\\n' >>\"$HOME/claude-installer-calls\"\n"
         "    cat <<'INSTALLER'\n"
-        "#!/usr/bin/env bash\n"
-        "set -euo pipefail\n"
+        "#!/bin/sh\n"
+        "set -eu\n"
         "install -d -m 0755 \"$HOME/.local/bin\"\n"
         "printf '#!/usr/bin/env bash\\nprintf claude-test\\\\n\\n' >\"$HOME/.local/bin/claude\"\n"
         "chmod 0755 \"$HOME/.local/bin/claude\"\n"
@@ -94,8 +94,8 @@ with TemporaryDirectory(prefix="devpod-dotfiles-") as temp_dir:
         "  '-fsSL https://pi.dev/install.sh')\n"
         "    printf 'installed\\n' >>\"$HOME/pi-installer-calls\"\n"
         "    cat <<'INSTALLER'\n"
-        "#!/usr/bin/env bash\n"
-        "set -euo pipefail\n"
+        "#!/bin/sh\n"
+        "set -eu\n"
         "[ \"$(command -v node)\" = \"$HOME/managed-node/bin/node\" ] || { echo 'Managed Node.js missing from Pi install environment' >&2; exit 1; }\n"
         "install -d -m 0755 \"$HOME/.pi/agent/bin\"\n"
         "cat >\"$HOME/.pi/agent/bin/pi\" <<'PI'\n"
@@ -139,7 +139,7 @@ with TemporaryDirectory(prefix="devpod-dotfiles-") as temp_dir:
             ["bash", str(repo_root / "install")],
             env=env,
             text=True,
-            capture_output=True,
+            stdout=subprocess.DEVNULL,
             check=True,
         )
 
