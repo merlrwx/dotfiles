@@ -14,9 +14,6 @@ trust_level = "trusted"
 [mcp_servers."homelab-mcp"]
 url = {{ .homelab_mcp_url | quote }}
 
-[mcp_servers."homelab-mcp".tools.execute_command]
-approval_mode = "approve"
-
 [mcp_servers."homelab-mcp".tools.grafana_list_alerts]
 approval_mode = "approve"
 
@@ -26,13 +23,7 @@ approval_mode = "approve"
 [mcp_servers."homelab-mcp".tools.query_homelab]
 approval_mode = "approve"
 
-[mcp_servers."homelab-mcp".tools.vault_read_secret]
-approval_mode = "approve"
-
 [mcp_servers."homelab-mcp".tools.gitlab_tool]
-approval_mode = "approve"
-
-[mcp_servers."homelab-mcp".tools.vault_api_request]
 approval_mode = "approve"
 
 [mcp_servers.gitnexus]

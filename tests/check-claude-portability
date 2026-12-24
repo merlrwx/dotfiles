@@ -68,6 +68,14 @@ for server, tool in re.findall(
 PY
 )
 
+# Commands and secrets ask, even where an earlier apply had allowed them.
+sensitive='["mcp__homelab-mcp__execute_command", "mcp__homelab-mcp__vault_read_secret", "mcp__homelab-mcp__vault_api_request"]'
+python3 "$script" <<<"{\"permissions\":{\"allow\":$sensitive}}" |
+    jq -e --argjson tools "$sensitive" '(.permissions.allow | any(IN($tools[])) | not) and .permissions.ask == $tools' >/dev/null || {
+    printf 'FAIL: sensitive homelab tools do not ask first\n' >&2
+    exit 1
+}
+
 # Delegated subagents default to Sonnet, and Claude never claims attribution.
 jq -e '.env.CLAUDE_CODE_SUBAGENT_MODEL == "sonnet" and .attribution == {"commit": "", "pr": ""}' \
     <<<"$fresh" >/dev/null || {

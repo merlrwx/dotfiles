@@ -22,17 +22,27 @@ settings.pop("includeCoAuthoredBy", None)  # deprecated predecessor of attributi
 permissions = settings.setdefault("permissions", {})
 allow = permissions.setdefault("allow", [])
 for rule in [
-    "mcp__homelab-mcp__execute_command",
     "mcp__homelab-mcp__grafana_list_alerts",
     "mcp__homelab-mcp__kubernetes_kubectl",
     "mcp__homelab-mcp__query_homelab",
-    "mcp__homelab-mcp__vault_read_secret",
     "mcp__homelab-mcp__gitlab_tool",
-    "mcp__homelab-mcp__vault_api_request",
     "mcp__gitnexus__list_repos",
 ]:
     if rule not in allow:
         allow.append(rule)
+
+# Running commands and reading secrets always asks. "ask" outranks "allow", and
+# earlier versions of this script allowed these, so drop those entries too.
+ask = permissions.setdefault("ask", [])
+for rule in [
+    "mcp__homelab-mcp__execute_command",
+    "mcp__homelab-mcp__vault_read_secret",
+    "mcp__homelab-mcp__vault_api_request",
+]:
+    if rule in allow:
+        allow.remove(rule)
+    if rule not in ask:
+        ask.append(rule)
 
 # The portable goal hook speaks Claude Code's Stop-hook protocol. agent-check
 # runs the repository's `mise run check` when the tree changed. Herdr adds its
