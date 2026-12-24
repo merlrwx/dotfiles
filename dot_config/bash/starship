@@ -20,6 +20,7 @@ __dotfiles_starship_postexec() {
 }
 __dotfiles_starship_precmd() {
     local status=$? pipeline=("${PIPESTATUS[@]}")
+    # shellcheck disable=SC2034 # ble/util/assign evaluates "pipeline" below.
     if [[ ${BLE_ATTACHED-} && ${#BLE_PIPESTATUS[@]} -gt 0 ]]; then
         pipeline=("${BLE_PIPESTATUS[@]}")
     fi

@@ -51,7 +51,14 @@ unset __dotfiles_wsl
 
 # Useful folders
 export REPOS="$HOME/jd/20-29-code/repos"
-export DOTFILES="$HOME/.dotfiles"
+export ZETTELKASTEN="${ZETTELKASTEN:-$REPOS/private/zettelkasten}"
+# Prefer a working checkout; hosts without one have only chezmoi's source.
+if [[ ! -d ${DOTFILES:-} ]]; then
+    for DOTFILES in "$HOME/.dotfiles" "$REPOS/public/dotfiles" "$HOME/.local/share/chezmoi"; do
+        [[ ! -d $DOTFILES ]] || break
+    done
+    export DOTFILES
+fi
 
 # Bash history
 export HISTFILE="$HOME/.bash_history"
@@ -66,6 +73,7 @@ alias e='exit'
 alias ..='cd ..'
 alias repos='cd "$REPOS"'
 alias dot='cd "$DOTFILES"'
+alias cdzk='cd "$ZETTELKASTEN"'
 
 alias t='tmux'
 alias gs='git status'
@@ -81,8 +89,10 @@ y() {
     tmp="$(mktemp -t "yazi-cwd.XXXXXX")"
     command yazi "$@" --cwd-file="$tmp"
     IFS= read -r -d '' cwd < "$tmp"
-    [[ "$cwd" != "$PWD" && -d "$cwd" ]] && builtin cd -- "$cwd"
     command rm -f -- "$tmp"
+    if [[ "$cwd" != "$PWD" && -d "$cwd" ]]; then
+        builtin cd -- "$cwd" || return
+    fi
 }
 
 # Preserve the caller's permission policy, including on resume. Isolated workers
@@ -130,8 +140,14 @@ if command -v mise >/dev/null 2>&1; then
 fi
 
 # fzf key bindings: Ctrl-T (files), Ctrl-R (history), Alt-C (directories).
+# ble.sh loads its own fzf integration when idle, which keeps startup faster.
 if command -v fzf >/dev/null 2>&1; then
-    eval "$(fzf --bash)"
+    if [[ ${BLE_VERSION-} ]]; then
+        ble-import -d integration/fzf-completion
+        ble-import -d integration/fzf-key-bindings
+    else
+        eval "$(fzf --bash)"
+    fi
 fi
 
 # zoxide: `z` and `zi` jump to frecent directories. `cd` stays the shell builtin.
@@ -152,6 +168,7 @@ for pattern_file in "$HOME"/.config/fabric/patterns/*; do
 
     [[ "$alias_name" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ ]] || continue
     printf -v pattern_argument '%q' "$pattern_name"
+    # shellcheck disable=SC2139 # The names are meant to expand now.
     alias "$alias_name=fabric --pattern $pattern_argument"
 done
 
@@ -184,18 +201,31 @@ if [[ -r "$HOME/.config/bash/completions/init" ]]; then
     source -- "$HOME/.config/bash/completions/init"
 fi
 
-# SSH agent
+# SSH agent: shells without an inherited agent share one on a fixed socket.
 if [[ -z ${SSH_AUTH_SOCK:-} && -r "$HOME/.ssh/id_ed25519" ]]; then
-    eval "$(ssh-agent -s)" >/dev/null
-    ssh-add "$HOME/.ssh/id_ed25519" >/dev/null 2>&1
+    export SSH_AUTH_SOCK="${XDG_RUNTIME_DIR:-$HOME/.ssh}/dotfiles-ssh-agent.sock"
+    ssh-add -l >/dev/null 2>&1
+    __dotfiles_ssh_status=$?
+    if ((__dotfiles_ssh_status == 2)); then # 2: nothing answers on the socket.
+        command rm -f -- "$SSH_AUTH_SOCK"
+        eval "$(ssh-agent -s -a "$SSH_AUTH_SOCK")" >/dev/null
+    fi
+    if ((__dotfiles_ssh_status != 0)); then
+        ssh-add "$HOME/.ssh/id_ed25519" >/dev/null 2>&1
+    fi
+    unset __dotfiles_ssh_status
     if [[ -n ${TMUX:-} ]]; then
         tmux set-environment -g SSH_AUTH_SOCK "$SSH_AUTH_SOCK" 2>/dev/null
     fi
 fi
 
-# Auto-start tmux in Alacritty (only if not already in tmux)
+# Auto-start tmux in Alacritty (only if not already in tmux). The first window
+# opens or resumes "main"; while that is on screen, others get their own session.
 if [[ -z "$TMUX" ]] && [[ "$TERM" == "alacritty" ]]; then
-    exec tmux new-session -s main
+    if [[ -n $(tmux list-clients -t =main 2>/dev/null) ]]; then
+        exec tmux new-session
+    fi
+    exec tmux new-session -A -s main
 fi
 
 # Remote identity is constant for this shell: avoid a subprocess on each prompt.

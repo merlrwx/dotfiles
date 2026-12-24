@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Directory shortcuts, the shared SSH agent and Alacritty's tmux sessions.
+set -euo pipefail
+
+repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+root="$(mktemp -d)"
+trap 'pkill -f "ssh-agent -s -a $root/" || :; rm -rf -- "$root"' EXIT
+
+fail() {
+    printf 'FAIL: %s\n' "$1" >&2
+    exit 1
+}
+
+home="$root/home"
+bin="$root/bin"
+repos="$home/jd/20-29-code/repos"
+mkdir -p "$home/.ssh" "$home/.local/share/chezmoi" "$repos/private/zettelkasten" "$repos/public" "$root/run" "$bin"
+chmod 700 "$home/.ssh" "$root/run"
+
+shell() { # Run a command in an interactive shell that reads the host .bashrc.
+    env -u TMUX -u DOTFILES -u ZETTELKASTEN -u SSH_AGENT_PID HOME="$home" PATH="$bin:/usr/bin:/bin" \
+        XDG_RUNTIME_DIR="$root/run" TERM="${TEST_TERM:-dumb}" PS1= PROMPT_COMMAND=: \
+        SSH_AUTH_SOCK="${TEST_SOCK-/dev/null}" \
+        bash --rcfile "$repo_root/dot_bashrc" -ic "$1" 2>/dev/null
+}
+
+[[ "$(shell $'cdzk\npwd')" == "$repos/private/zettelkasten" ]] || fail 'cdzk does not open the zettelkasten'
+[[ "$(shell $'dot\npwd')" == "$home/.local/share/chezmoi" ]] || fail 'dot does not fall back to the chezmoi source'
+mkdir "$repos/public/dotfiles"
+[[ "$(shell $'dot\npwd')" == "$repos/public/dotfiles" ]] || fail 'dot does not prefer the working checkout'
+mkdir "$home/.dotfiles"
+[[ "$(shell $'dot\npwd')" == "$home/.dotfiles" ]] || fail 'dot does not use an existing ~/.dotfiles'
+
+# Every shell without an inherited agent reuses one agent holding the key.
+ssh-keygen -q -t ed25519 -N '' -f "$home/.ssh/id_ed25519"
+fingerprint="$(ssh-keygen -lf "$home/.ssh/id_ed25519.pub" | cut -d' ' -f2)"
+for _ in 1 2; do
+    keys="$(TEST_SOCK='' shell 'ssh-add -l')"
+    [[ "$keys" == *"$fingerprint"* && "$keys" != *$'\n'* ]] || fail "shared agent does not hold the key: $keys"
+done
+[[ "$(pgrep -fc "ssh-agent -s -a $root/")" == 1 ]] || fail 'more than one SSH agent was started'
+pkill -f "ssh-agent -s -a $root/"
+[[ "$(TEST_SOCK='' shell 'ssh-add -l')" == *"$fingerprint"* ]] || fail 'a stale agent socket was not replaced'
+
+# Alacritty: the first window owns "main"; a second gets its own session.
+printf '#!/bin/sh\ncase $1 in list-clients) printf %%s "$CLIENTS" ;; *) echo "tmux $*" ;; esac\n' >"$bin/tmux"
+chmod +x "$bin/tmux"
+[[ "$(CLIENTS='' TEST_TERM=alacritty shell :)" == 'tmux new-session -A -s main' ]] || fail 'the first window does not resume main'
+[[ "$(CLIENTS=/dev/pts/1 TEST_TERM=alacritty shell :)" == 'tmux new-session' ]] || fail 'a second window does not get its own session'
+
+printf 'Shell session checks passed.\n'
