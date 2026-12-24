@@ -31,6 +31,8 @@ jobs:
           version: 2026.12.11
           install: false
       - name: Install the tools the checks use
+        env:
+          GITHUB_TOKEN: ${{ github.token }} # avoids the anonymous API rate limit
         run: >-
           mise install actionlint gitleaks ruff shellcheck
           chezmoi delta fzf jq neovim node python starship tmux zoxide
