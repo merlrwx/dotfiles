@@ -45,6 +45,29 @@ if [[ -r /proc/meminfo ]]; then
 fi
 ! AGENT_HEAVY_SETTLE=600 "$heavy" --wait 0 -- true 2>/dev/null || fail 'settle time was ignored'
 
+# Memory left in a capped parent cgroup counts, not only the host's.
+python3 - "$heavy" "$root/cgroup" <<'PY'
+import importlib.machinery, importlib.util, pathlib, sys
+sys.dont_write_bytecode = True
+loader = importlib.machinery.SourceFileLoader("heavy", sys.argv[1])
+module = importlib.util.module_from_spec(importlib.util.spec_from_loader("heavy", loader))
+loader.exec_module(module)
+root = pathlib.Path(sys.argv[2])
+leaf = root / "agents.slice/herdr.scope"
+leaf.mkdir(parents=True)
+mib = 1024 * 1024
+(leaf / "memory.max").write_text("max\n")
+(leaf.parent / "memory.max").write_text(f"{3584 * mib}\n")
+(leaf.parent / "memory.current").write_text(f"{3000 * mib}\n")
+(leaf.parent / "memory.stat").write_text(f"anon 5\nactive_file {100 * mib}\ninactive_file {200 * mib}\n")
+own = root / "self"
+own.write_text("0::/agents.slice/herdr.scope\n")
+assert module.cgroup_available_mb(own, root) == 884
+(leaf.parent / "memory.max").write_text("max\n")
+assert module.cgroup_available_mb(own, root) is None
+assert module.cgroup_available_mb(root / "missing", root) is None
+PY
+
 # A killed holder releases its slot.
 kill -KILL "$first"; wait "$first" 2>/dev/null || true
 until_true in_use 0; touch "$root/go"
@@ -74,7 +97,7 @@ done
 python3 -c 'import socket,sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$root/run/systemd/private"
 touch "$root/agents.slice"
 launch() { env -u HERDR_ENV PATH="$root/bin:$PATH" XDG_RUNTIME_DIR="$root/run" "$@" bash "$bin/executable_herdr-launch" --session s; }
-[[ "$(launch AGENTS_SLICE="$root/agents.slice")" == 'systemd-run --user --scope --quiet --collect --slice=agents.slice -- herdr --session s' ]] || fail 'Herdr was not capped'
+[[ "$(launch AGENTS_SLICE="$root/agents.slice")" == 'systemd-run --user --scope --quiet --collect --slice=agents.slice -p OOMPolicy=continue -- herdr --session s' ]] || fail 'Herdr was not capped'
 [[ "$(launch AGENTS_SLICE="$root/none")" == 'herdr --session s' ]] || fail 'Herdr needs no slice'
 [[ "$(launch AGENTS_SLICE="$root/agents.slice" HERDR_ENV=1)" == 'herdr --session s' ]] || fail 'a pane was moved'
 echo 'agent-heavy checks passed.'

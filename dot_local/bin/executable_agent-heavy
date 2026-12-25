@@ -3,7 +3,8 @@
 
 At most AGENT_HEAVY_SLOTS (default 2) commands run at once across all agents.
 The first always starts. Another starts only once the previous one has had
-time to grow and AGENT_HEAVY_MIN_MEMORY_MB (default 3072) is still available.
+time to grow and AGENT_HEAVY_MIN_MEMORY_MB (default 3072) is still available,
+both on the host and in any memory-capped cgroup this runs in.
 Locks are released by the kernel, so a killed job never blocks the queue.
 """
 from __future__ import annotations
@@ -39,11 +40,33 @@ def state_dir() -> Path:
     return path
 
 
+def cgroup_available_mb(own: Path = Path("/proc/self/cgroup"),
+                        root: Path = Path("/sys/fs/cgroup")) -> int | None:
+    """Return the least memory left under any cgroup v2 limit above this process."""
+    try:
+        found = re.search(r"^0::/(.*)$", own.read_text(), re.MULTILINE)
+    except OSError:
+        return None
+    left = []
+    group = root / found[1] if found else root
+    while group != root and root in group.parents:
+        with contextlib.suppress(OSError, ValueError):  # "max" means no limit.
+            limit = int((group / "memory.max").read_text())
+            used = int((group / "memory.current").read_text())
+            # The kernel drops file cache before it kills anything.
+            stat = dict(line.split() for line in (group / "memory.stat").read_text().splitlines())
+            cache = int(stat.get("active_file", 0)) + int(stat.get("inactive_file", 0))
+            left.append(max(0, limit - used + cache) // (1024 * 1024))
+        group = group.parent
+    return min(left, default=None)
+
+
 def available_mb() -> int | None:
+    host = None
     with contextlib.suppress(FileNotFoundError):  # Only Linux has /proc/meminfo.
         found = re.search(r"^MemAvailable:\s+(\d+) kB$", Path("/proc/meminfo").read_text(), re.MULTILINE)
-        return int(found[1]) // 1024 if found else None
-    return None
+        host = int(found[1]) // 1024 if found else None
+    return min((mb for mb in (host, cgroup_available_mb()) if mb is not None), default=None)
 
 
 def try_lock(path: Path) -> int | None:

@@ -239,14 +239,16 @@ must not be reused blindly after a server change.
 `AGENT_MIN_DISK_MB`; 0 disables one. A refused queued task stays queued.
 
 `agent-heavy -- COMMAND` queues heavy work across every agent on the host: at most two
-commands run at once, and the second starts only with 3072 MiB still available. Goal and
+commands run at once, and the second starts only with 3072 MiB still available, both on the
+host and in the capped slice below. The first always starts, so it can still run out. Goal and
 worker verifiers and the `mise run check` Stop hook use it already; agents are told to use
 it for test suites and builds. `agent-heavy --status` lists running jobs. Change the limits
 with `AGENT_HEAVY_SLOTS` (0 disables the queue) and `AGENT_HEAVY_MIN_MEMORY_MB`. It does not
 see commands started without it.
 
 Where the host installs `/etc/systemd/user/agents.slice`, `herdr-launch` starts Herdr in that
-slice, so its memory limit covers every agent and a new SSH login stays outside it. This takes
+slice, so its memory limit covers every agent and a new SSH login stays outside it. A command
+that runs out of memory there is killed without stopping Herdr or the other panes. This takes
 effect when the Herdr server next starts from an interactive shell.
 
 `agent-tidy` lists rebuildable leftovers and `agent-tidy --apply` removes them. A systemd
