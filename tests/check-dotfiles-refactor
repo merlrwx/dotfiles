@@ -71,7 +71,7 @@ assert '"nvim-mini/mini.pairs", enabled = false' in (nvim / "lua/plugins/disable
 good_to_have = (nvim / "lua/plugins/good_to_have.lua").read_text()
 assert "shortcuts/no-neck-pain.nvim" in good_to_have
 assert "sotte/presenting.nvim" in good_to_have
-assert not any("zettel" in path.name.lower() for path in (nvim / "lua").rglob("*"))
+assert "require(\"config.zettelkasten\").setup()" in (nvim / "init.lua").read_text()
 
 aliases = (root / "dot_config/bash/aliases").read_text()
 assert "alias cat='bat --paging=never'" in aliases

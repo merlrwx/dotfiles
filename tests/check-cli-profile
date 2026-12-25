@@ -33,6 +33,7 @@ shared_paths=(
     .config/nvim/init.lua
     .config/nvim/lua/config/clipboard.lua
     .config/nvim/lua/config/options.lua
+    .config/nvim/lua/config/zettelkasten.lua
     .config/nvim/lua/plugins/gruvbox_material.lua
     .config/nvim/lua/plugins/extras.lua
     .config/nvim/lua/plugins/disabled.lua

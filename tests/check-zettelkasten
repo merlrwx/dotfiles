@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# Exercise the Zettelkasten module against a throwaway vault and remote.
+set -euo pipefail
+
+repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+work="$(mktemp -d)"
+trap 'rm -rf -- "$work"' EXIT
+
+export HOME="$work/home" ZETTELKASTEN="$work/vault" OTHER="$work/other"
+export GIT_CONFIG_GLOBAL="$work/gitconfig" GIT_CONFIG_NOSYSTEM=1
+mkdir -p "$HOME"
+git config --global user.name Test
+git config --global user.email test@example.invalid
+git config --global init.defaultBranch main
+
+git init --quiet --bare "$work/remote.git"
+git clone --quiet "$work/remote.git" "$ZETTELKASTEN" 2>/dev/null
+mkdir "$ZETTELKASTEN/Templates"
+cat >"$ZETTELKASTEN/Templates/daily.md" <<'EOF'
+## [[<% tp.date.yesterday () %>]] - [[<% tp.date.tomorrow () %>]]
+Week: [[<% tp.date.now("gggg-[W]ww") %>]]
+EOF
+printf '# Week\n<%% tp.date.now("YYYYMMDDHHmm") %%>\n' >"$ZETTELKASTEN/Templates/weekly.md"
+cp "$ZETTELKASTEN/Templates/weekly.md" "$ZETTELKASTEN/Templates/monthly.md"
+printf -- '---\ncreated: <%% tp.date.now("YYYY-MM-DD") %%>\n---\n# <%% tp.file.title %%>\n' >"$ZETTELKASTEN/Templates/Input.md"
+git -C "$ZETTELKASTEN" add --all
+git -C "$ZETTELKASTEN" commit --quiet -m init
+git -C "$ZETTELKASTEN" push --quiet origin main
+git clone --quiet "$work/remote.git" "$OTHER"
+
+cat >"$work/test.lua" <<'EOF'
+local zk = require("config.zettelkasten")
+zk.setup()
+local messages = {}
+vim.notify = function(message) messages[#messages + 1] = message end
+local function read(path) return table.concat(vim.fn.readfile(path), "\n") end
+local function sh(command)
+    local out = vim.fn.system(command)
+    assert(vim.v.shell_error == 0, out)
+    return vim.trim(out)
+end
+
+-- 1 January 2027 falls in ISO week 53 of 2026.
+local new_year = os.time({ year = 2027, month = 1, day = 1, hour = 0, min = 5 })
+local daily = read(zk.root .. "/Templates/daily.md")
+assert(zk.render(daily, "x", new_year) == "## [[2026-12-31]] - [[2027-01-02]]\nWeek: [[2026-W53]]")
+assert(zk.render("<% unknown %>", "x", new_year) == "<% unknown %>")
+
+for _, open in ipairs({ zk.today, zk.week, zk.month }) do
+    open()
+    local path = vim.api.nvim_buf_get_name(0)
+    assert(not read(path):find("<%", 1, true), "unfilled template: " .. path)
+    vim.fn.writefile({ "my words" }, path)
+    vim.cmd("edit!")
+    open()
+    assert(vim.api.nvim_buf_get_name(0) == path and read(path) == "my words", "note overwritten")
+end
+assert(not vim.diagnostic.is_enabled({ bufnr = 0 }) and vim.b.autoformat == false and not vim.wo.spell)
+
+vim.defer_fn = function(callback) callback() end
+vim.ui.select = function(items, _, done) done(items[1]) end
+vim.ui.input = function(_, done) done("50% done & more") end
+zk.new()
+assert(read(zk.root .. "/Input/Courses/50% done & more.md"):find("# 50% done & more", 1, true))
+vim.ui.input = function(_, done) done("../escape") end
+zk.new()
+assert(messages[#messages]:find("cannot contain"))
+
+-- Sync publishes, and picks up another machine's commit.
+assert(zk.sync(), messages[#messages])
+sh('cd "$OTHER" && git pull -q && echo theirs >shared.md && git add . && git commit -qm theirs && git push -q')
+assert(zk.sync(), messages[#messages])
+assert(read(zk.root .. "/shared.md") == "theirs")
+
+-- A conflict keeps the local commit and leaves no rebase behind.
+sh('cd "$OTHER" && echo remote >shared.md && git commit -qam remote && git push -q')
+vim.fn.writefile({ "mine" }, zk.root .. "/shared.md")
+assert(not zk.sync())
+assert(messages[#messages]:find("Pull failed"))
+assert(read(zk.root .. "/shared.md") == "mine")
+assert(sh('cd "$ZETTELKASTEN" && git status --porcelain') == "")
+assert(vim.fn.isdirectory(zk.root .. "/.git/rebase-merge") == 0)
+
+-- Markdown outside the vault keeps its diagnostics.
+vim.cmd.edit(vim.env.OTHER .. "/shared.md")
+assert(vim.diagnostic.is_enabled({ bufnr = 0 }))
+EOF
+
+timeout 60 nvim --headless -u NONE --cmd "set rtp^=$repo_root/dot_config/nvim" \
+    -c "lua local ok, err = pcall(dofile, '$work/test.lua'); if not ok then io.stderr:write(tostring(err) .. '\n'); vim.cmd('cquit 1') end" -c 'qa!'
+printf 'Zettelkasten checks passed.\n'

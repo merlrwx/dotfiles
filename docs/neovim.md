@@ -38,6 +38,21 @@ picker, `Alt h` toggles hidden files and `Alt i` toggles ignored files. See the
 [LazyVim fzf extra](https://www.lazyvim.org/extras/editor/fzf) for the full
 mapping list.
 
+## Zettelkasten
+
+`lua/config/zettelkasten.lua` adds five keys, and only where the vault exists
+(`$ZETTELKASTEN`). Everything else in the vault uses the default keys.
+
+- `Space z d`, `Space z w` and `Space z m`: open today's, this week's or this month's
+  note, creating it from the vault's own template when it is missing. An existing note is never changed.
+- `Space z n`: choose a note type (Input, Inbox, Zettel and so on) and type a title.
+- `Space z s`: save, commit, pull and push. On a conflict it undoes the pull, keeps
+  your commit and shows the error.
+
+Vault notes show no lint warnings or spelling underlines and are not reformatted on
+save. Markdown in other repositories keeps all three. The daily how-to is
+`Neovim Workflow.md` in the vault.
+
 ## Optional plugins
 
 - NoNeckPain starts automatically and centers the current editing window. Run
